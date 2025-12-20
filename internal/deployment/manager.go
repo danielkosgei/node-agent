@@ -1,0 +1,790 @@
+// Package deployment provides deployment lifecycle management for the node agent.
+package deployment
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/narvanalabs/node-agent/internal/health"
+	"github.com/narvanalabs/node-agent/internal/logs"
+	"github.com/narvanalabs/node-agent/internal/models"
+	"github.com/narvanalabs/node-agent/internal/nix"
+	"github.com/narvanalabs/node-agent/internal/podman"
+	"github.com/narvanalabs/node-agent/internal/state"
+)
+
+// Common errors returned by DeploymentManager operations.
+var (
+	ErrDeploymentNotFound    = errors.New("deployment not found")
+	ErrInvalidDeploymentID   = errors.New("invalid deployment ID")
+	ErrInvalidArtifact       = errors.New("invalid artifact")
+	ErrInvalidBuildType      = errors.New("invalid build type")
+	ErrInvalidStateTransition = errors.New("invalid state transition")
+	ErrMaxRestartsExceeded   = errors.New("maximum restart attempts exceeded")
+	ErrShuttingDown          = errors.New("manager is shutting down")
+)
+
+// Manager defines the interface for deployment lifecycle management.
+type Manager interface {
+	// Deploy initiates a new deployment.
+	Deploy(ctx context.Context, req *models.DeployRequest) error
+	// Stop gracefully stops a deployment.
+	Stop(ctx context.Context, deploymentID string) error
+	// GetStatus returns the current status of a deployment.
+	GetStatus(deploymentID string) (*models.DeploymentStatus, error)
+	// ListDeployments returns all deployments.
+	ListDeployments() []*models.DeploymentStatus
+	// Reconcile reconciles local state with running containers on startup.
+	Reconcile(ctx context.Context) error
+	// Shutdown gracefully shuts down the manager.
+	Shutdown(ctx context.Context) error
+}
+
+// ManagerConfig holds configuration for the deployment manager.
+type ManagerConfig struct {
+	MaxRestarts int
+	StopTimeout time.Duration
+}
+
+
+// DefaultManagerConfig returns a ManagerConfig with default values.
+func DefaultManagerConfig() ManagerConfig {
+	return ManagerConfig{
+		MaxRestarts: 3,
+		StopTimeout: 30 * time.Second,
+	}
+}
+
+// manager implements the Manager interface.
+type manager struct {
+	config        ManagerConfig
+	podmanClient  podman.Client
+	stateStore    state.StateStore
+	healthChecker health.Checker
+	nixFetcher    nix.Fetcher
+	logStreamer   logs.Streamer
+
+	// deployments tracks active deployments by ID
+	deployments map[string]*deploymentContext
+	mu          sync.RWMutex
+
+	// shutdown coordination
+	shuttingDown bool
+	shutdownCh   chan struct{}
+	wg           sync.WaitGroup
+}
+
+// deploymentContext holds runtime context for a deployment.
+type deploymentContext struct {
+	state      *models.DeploymentState
+	cancelFunc context.CancelFunc
+	mu         sync.RWMutex
+}
+
+// NewManager creates a new deployment manager.
+func NewManager(
+	config ManagerConfig,
+	podmanClient podman.Client,
+	stateStore state.StateStore,
+	healthChecker health.Checker,
+	nixFetcher nix.Fetcher,
+	logStreamer logs.Streamer,
+) Manager {
+	return &manager{
+		config:        config,
+		podmanClient:  podmanClient,
+		stateStore:    stateStore,
+		healthChecker: healthChecker,
+		nixFetcher:    nixFetcher,
+		logStreamer:   logStreamer,
+		deployments:   make(map[string]*deploymentContext),
+		shutdownCh:    make(chan struct{}),
+	}
+}
+
+// ListDeployments returns all deployments with their current status.
+func (m *manager) ListDeployments() []*models.DeploymentStatus {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	statuses := make([]*models.DeploymentStatus, 0, len(m.deployments))
+	for _, dc := range m.deployments {
+		dc.mu.RLock()
+		status := &models.DeploymentStatus{
+			DeploymentID: dc.state.DeploymentID,
+			Status:       dc.state.Status,
+			Health:       m.healthChecker.GetHealth(dc.state.DeploymentID),
+			StartedAt:    dc.state.CreatedAt,
+			UpdatedAt:    dc.state.UpdatedAt,
+		}
+		dc.mu.RUnlock()
+		statuses = append(statuses, status)
+	}
+
+	return statuses
+}
+
+// GetStatus returns the current status of a deployment.
+func (m *manager) GetStatus(deploymentID string) (*models.DeploymentStatus, error) {
+	if deploymentID == "" {
+		return nil, ErrInvalidDeploymentID
+	}
+
+	m.mu.RLock()
+	dc, ok := m.deployments[deploymentID]
+	m.mu.RUnlock()
+
+	if !ok {
+		return nil, ErrDeploymentNotFound
+	}
+
+	dc.mu.RLock()
+	defer dc.mu.RUnlock()
+
+	return &models.DeploymentStatus{
+		DeploymentID: dc.state.DeploymentID,
+		Status:       dc.state.Status,
+		Health:       m.healthChecker.GetHealth(deploymentID),
+		StartedAt:    dc.state.CreatedAt,
+		UpdatedAt:    dc.state.UpdatedAt,
+	}, nil
+}
+
+
+// Deploy initiates a new deployment.
+func (m *manager) Deploy(ctx context.Context, req *models.DeployRequest) error {
+	// Validate request
+	if err := m.validateDeployRequest(req); err != nil {
+		return err
+	}
+
+	// Check if shutting down
+	m.mu.RLock()
+	if m.shuttingDown {
+		m.mu.RUnlock()
+		return ErrShuttingDown
+	}
+	m.mu.RUnlock()
+
+	// Create initial deployment state
+	now := time.Now()
+	deployState := &models.DeploymentState{
+		DeploymentID: req.DeploymentID,
+		Artifact:     req.Artifact,
+		BuildType:    req.BuildType,
+		Config:       req.Config,
+		Status:       models.StatusPending,
+		RestartCount: 0,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+
+	// Create deployment context
+	deployCtx, cancel := context.WithCancel(context.Background())
+	dc := &deploymentContext{
+		state:      deployState,
+		cancelFunc: cancel,
+	}
+
+	// Register deployment
+	m.mu.Lock()
+	m.deployments[req.DeploymentID] = dc
+	m.mu.Unlock()
+
+	// Persist initial state
+	if err := m.stateStore.SaveDeployment(deployState); err != nil {
+		m.removeDeployment(req.DeploymentID)
+		return fmt.Errorf("failed to save deployment state: %w", err)
+	}
+
+	// Start deployment in background
+	m.wg.Add(1)
+	go m.runDeployment(deployCtx, dc, req)
+
+	return nil
+}
+
+// validateDeployRequest validates a deploy request.
+func (m *manager) validateDeployRequest(req *models.DeployRequest) error {
+	if req == nil {
+		return ErrInvalidDeploymentID
+	}
+	if req.DeploymentID == "" {
+		return ErrInvalidDeploymentID
+	}
+	if req.Artifact == "" {
+		return ErrInvalidArtifact
+	}
+	if req.BuildType != models.BuildTypeOCI && req.BuildType != models.BuildTypePureNix {
+		return ErrInvalidBuildType
+	}
+	return nil
+}
+
+// runDeployment runs the deployment process.
+func (m *manager) runDeployment(ctx context.Context, dc *deploymentContext, req *models.DeployRequest) {
+	defer m.wg.Done()
+
+	// Transition to starting
+	if err := m.transitionState(dc, models.StatusStarting); err != nil {
+		m.failDeployment(dc, fmt.Sprintf("failed to transition to starting: %v", err))
+		return
+	}
+
+	var containerID string
+	var err error
+
+	// Deploy based on build type
+	switch req.BuildType {
+	case models.BuildTypeOCI:
+		containerID, err = m.deployOCI(ctx, dc, req)
+	case models.BuildTypePureNix:
+		containerID, err = m.deployPureNix(ctx, dc, req)
+	default:
+		err = ErrInvalidBuildType
+	}
+
+	if err != nil {
+		m.failDeployment(dc, fmt.Sprintf("deployment failed: %v", err))
+		return
+	}
+
+	// Update container ID
+	dc.mu.Lock()
+	dc.state.ContainerID = containerID
+	dc.state.UpdatedAt = time.Now()
+	dc.mu.Unlock()
+
+	// Persist state with container ID
+	if err := m.stateStore.SaveDeployment(dc.state); err != nil {
+		m.failDeployment(dc, fmt.Sprintf("failed to save deployment state: %v", err))
+		return
+	}
+
+	// Transition to running
+	if err := m.transitionState(dc, models.StatusRunning); err != nil {
+		m.failDeployment(dc, fmt.Sprintf("failed to transition to running: %v", err))
+		return
+	}
+
+	// Start log capture
+	if err := m.logStreamer.StartCapture(req.DeploymentID, containerID); err != nil {
+		// Log error but don't fail deployment
+		fmt.Printf("warning: failed to start log capture for %s: %v\n", req.DeploymentID, err)
+	}
+
+	// Register health check if configured
+	if req.Config.HealthCheck != nil {
+		if err := m.healthChecker.RegisterDeployment(req.DeploymentID, req.Config.HealthCheck); err != nil {
+			// Log error but don't fail deployment
+			fmt.Printf("warning: failed to register health check for %s: %v\n", req.DeploymentID, err)
+		}
+	}
+
+	// Monitor container for unexpected exits
+	m.monitorContainer(ctx, dc)
+}
+
+
+// deployOCI handles OCI container deployment.
+func (m *manager) deployOCI(ctx context.Context, dc *deploymentContext, req *models.DeployRequest) (string, error) {
+	// Pull the image
+	if err := m.podmanClient.PullImage(ctx, req.Artifact); err != nil {
+		return "", fmt.Errorf("failed to pull image: %w", err)
+	}
+
+	// Create container spec
+	spec := m.createContainerSpec(req)
+
+	// Create container
+	containerID, err := m.podmanClient.CreateContainer(ctx, spec)
+	if err != nil {
+		return "", fmt.Errorf("failed to create container: %w", err)
+	}
+
+	// Start container
+	if err := m.podmanClient.StartContainer(ctx, containerID); err != nil {
+		// Clean up container on failure
+		_ = m.podmanClient.RemoveContainer(ctx, containerID, true)
+		return "", fmt.Errorf("failed to start container: %w", err)
+	}
+
+	return containerID, nil
+}
+
+// deployPureNix handles Pure Nix deployment.
+func (m *manager) deployPureNix(ctx context.Context, dc *deploymentContext, req *models.DeployRequest) (string, error) {
+	// Check if closure is cached
+	if !m.nixFetcher.IsCached(req.Artifact) {
+		// Fetch from Attic
+		if err := m.nixFetcher.Fetch(ctx, req.Artifact); err != nil {
+			return "", fmt.Errorf("failed to fetch nix closure: %w", err)
+		}
+	}
+
+	// Verify signature
+	if err := m.nixFetcher.VerifySignature(req.Artifact); err != nil {
+		return "", fmt.Errorf("signature verification failed: %w", err)
+	}
+
+	// Create container spec with Nix store mount
+	spec := m.createNixContainerSpec(req)
+
+	// Create container
+	containerID, err := m.podmanClient.CreateContainer(ctx, spec)
+	if err != nil {
+		return "", fmt.Errorf("failed to create container: %w", err)
+	}
+
+	// Start container
+	if err := m.podmanClient.StartContainer(ctx, containerID); err != nil {
+		// Clean up container on failure
+		_ = m.podmanClient.RemoveContainer(ctx, containerID, true)
+		return "", fmt.Errorf("failed to start container: %w", err)
+	}
+
+	return containerID, nil
+}
+
+// createContainerSpec creates a container spec for OCI deployment.
+func (m *manager) createContainerSpec(req *models.DeployRequest) *podman.ContainerSpec {
+	// Merge env vars and secrets
+	env := make(map[string]string)
+	for k, v := range req.Config.EnvVars {
+		env[k] = v
+	}
+	for k, v := range req.Secrets {
+		env[k] = v
+	}
+
+	// Get resource limits
+	limits := req.Config.ResourceTier.ToLimits()
+
+	return &podman.ContainerSpec{
+		Name:         podman.ContainerNameFromDeploymentID(req.DeploymentID),
+		Image:        req.Artifact,
+		Env:          env,
+		PortMappings: req.Config.Ports,
+		Resources:    limits,
+		Labels: map[string]string{
+			"narvana.deployment_id": req.DeploymentID,
+			"narvana.build_type":    string(req.BuildType),
+			"narvana.managed":       "true",
+		},
+	}
+}
+
+// createNixContainerSpec creates a container spec for Pure Nix deployment.
+func (m *manager) createNixContainerSpec(req *models.DeployRequest) *podman.ContainerSpec {
+	// Merge env vars and secrets
+	env := make(map[string]string)
+	for k, v := range req.Config.EnvVars {
+		env[k] = v
+	}
+	for k, v := range req.Secrets {
+		env[k] = v
+	}
+
+	// Get resource limits
+	limits := req.Config.ResourceTier.ToLimits()
+
+	// The artifact is the store path, which is also the entry point
+	entryPoint := req.Artifact
+	if entryPoint[0] != '/' {
+		entryPoint = "/nix/store/" + entryPoint
+	}
+
+	return &podman.ContainerSpec{
+		Name:    podman.ContainerNameFromDeploymentID(req.DeploymentID),
+		Image:   "scratch", // Minimal base for Nix
+		Command: []string{entryPoint},
+		Env:     env,
+		Mounts: []podman.Mount{
+			{
+				Source:      "/nix/store",
+				Destination: "/nix/store",
+				Type:        "bind",
+				ReadOnly:    true,
+			},
+		},
+		PortMappings: req.Config.Ports,
+		Resources:    limits,
+		Labels: map[string]string{
+			"narvana.deployment_id": req.DeploymentID,
+			"narvana.build_type":    string(req.BuildType),
+			"narvana.store_path":    req.Artifact,
+			"narvana.managed":       "true",
+		},
+	}
+}
+
+
+// ValidStateTransitions defines valid state transitions.
+var ValidStateTransitions = map[models.Status][]models.Status{
+	models.StatusPending:  {models.StatusStarting, models.StatusFailed},
+	models.StatusStarting: {models.StatusRunning, models.StatusFailed},
+	models.StatusRunning:  {models.StatusStopping, models.StatusFailed},
+	models.StatusStopping: {models.StatusStopped, models.StatusFailed},
+	models.StatusStopped:  {}, // Terminal state
+	models.StatusFailed:   {}, // Terminal state
+}
+
+// IsValidTransition checks if a state transition is valid.
+func IsValidTransition(from, to models.Status) bool {
+	validTargets, ok := ValidStateTransitions[from]
+	if !ok {
+		return false
+	}
+	for _, valid := range validTargets {
+		if valid == to {
+			return true
+		}
+	}
+	return false
+}
+
+// transitionState transitions a deployment to a new state.
+func (m *manager) transitionState(dc *deploymentContext, newStatus models.Status) error {
+	dc.mu.Lock()
+	defer dc.mu.Unlock()
+
+	if !IsValidTransition(dc.state.Status, newStatus) {
+		return fmt.Errorf("%w: cannot transition from %s to %s",
+			ErrInvalidStateTransition, dc.state.Status, newStatus)
+	}
+
+	dc.state.Status = newStatus
+	dc.state.UpdatedAt = time.Now()
+
+	// Persist state change
+	if err := m.stateStore.SaveDeployment(dc.state); err != nil {
+		return fmt.Errorf("failed to persist state transition: %w", err)
+	}
+
+	return nil
+}
+
+// failDeployment marks a deployment as failed with an error message.
+func (m *manager) failDeployment(dc *deploymentContext, message string) {
+	dc.mu.Lock()
+	dc.state.Status = models.StatusFailed
+	dc.state.UpdatedAt = time.Now()
+	dc.mu.Unlock()
+
+	// Persist failed state
+	_ = m.stateStore.SaveDeployment(dc.state)
+}
+
+// monitorContainer monitors a container for unexpected exits and handles restarts.
+func (m *manager) monitorContainer(ctx context.Context, dc *deploymentContext) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-m.shutdownCh:
+			return
+		case <-ticker.C:
+			dc.mu.RLock()
+			containerID := dc.state.ContainerID
+			status := dc.state.Status
+			dc.mu.RUnlock()
+
+			// Only monitor running deployments
+			if status != models.StatusRunning {
+				continue
+			}
+
+			// Check container status
+			info, err := m.podmanClient.InspectContainer(ctx, containerID)
+			if err != nil {
+				// Container might have been removed
+				m.handleContainerExit(ctx, dc)
+				return
+			}
+
+			// Check if container has exited
+			if info.State == "exited" || info.State == "stopped" || info.State == "dead" {
+				m.handleContainerExit(ctx, dc)
+				return
+			}
+		}
+	}
+}
+
+// handleContainerExit handles an unexpected container exit.
+func (m *manager) handleContainerExit(ctx context.Context, dc *deploymentContext) {
+	dc.mu.Lock()
+	restartCount := dc.state.RestartCount
+	deploymentID := dc.state.DeploymentID
+	artifact := dc.state.Artifact
+	buildType := dc.state.BuildType
+	config := dc.state.Config
+	dc.mu.Unlock()
+
+	// Check if we've exceeded max restarts
+	if restartCount >= m.config.MaxRestarts {
+		m.failDeployment(dc, fmt.Sprintf("exceeded maximum restart attempts (%d)", m.config.MaxRestarts))
+		return
+	}
+
+	// Increment restart count
+	dc.mu.Lock()
+	dc.state.RestartCount++
+	dc.state.UpdatedAt = time.Now()
+	dc.mu.Unlock()
+
+	// Persist updated restart count
+	_ = m.stateStore.SaveDeployment(dc.state)
+
+	// Attempt restart
+	req := &models.DeployRequest{
+		DeploymentID: deploymentID,
+		Artifact:     artifact,
+		BuildType:    buildType,
+		Config:       config,
+	}
+
+	var containerID string
+	var err error
+
+	switch buildType {
+	case models.BuildTypeOCI:
+		containerID, err = m.deployOCI(ctx, dc, req)
+	case models.BuildTypePureNix:
+		containerID, err = m.deployPureNix(ctx, dc, req)
+	}
+
+	if err != nil {
+		m.failDeployment(dc, fmt.Sprintf("restart failed: %v", err))
+		return
+	}
+
+	// Update container ID
+	dc.mu.Lock()
+	dc.state.ContainerID = containerID
+	dc.state.UpdatedAt = time.Now()
+	dc.mu.Unlock()
+
+	// Persist state
+	_ = m.stateStore.SaveDeployment(dc.state)
+
+	// Restart log capture
+	_ = m.logStreamer.StartCapture(deploymentID, containerID)
+
+	// Continue monitoring
+	go m.monitorContainer(ctx, dc)
+}
+
+
+// Stop gracefully stops a deployment.
+func (m *manager) Stop(ctx context.Context, deploymentID string) error {
+	if deploymentID == "" {
+		return ErrInvalidDeploymentID
+	}
+
+	m.mu.RLock()
+	dc, ok := m.deployments[deploymentID]
+	m.mu.RUnlock()
+
+	if !ok {
+		return ErrDeploymentNotFound
+	}
+
+	// Transition to stopping
+	if err := m.transitionState(dc, models.StatusStopping); err != nil {
+		return err
+	}
+
+	// Cancel the deployment context to stop monitoring
+	if dc.cancelFunc != nil {
+		dc.cancelFunc()
+	}
+
+	// Stop log capture
+	_ = m.logStreamer.StopCapture(deploymentID)
+
+	// Unregister health check
+	_ = m.healthChecker.UnregisterDeployment(deploymentID)
+
+	// Stop the container
+	dc.mu.RLock()
+	containerID := dc.state.ContainerID
+	dc.mu.RUnlock()
+
+	if containerID != "" {
+		if err := m.podmanClient.StopContainer(ctx, containerID, m.config.StopTimeout); err != nil {
+			// Log error but continue with cleanup
+			fmt.Printf("warning: failed to stop container %s: %v\n", containerID, err)
+		}
+
+		// Remove the container
+		if err := m.podmanClient.RemoveContainer(ctx, containerID, true); err != nil {
+			// Log error but continue
+			fmt.Printf("warning: failed to remove container %s: %v\n", containerID, err)
+		}
+	}
+
+	// Transition to stopped
+	if err := m.transitionState(dc, models.StatusStopped); err != nil {
+		return err
+	}
+
+	// Remove from state store
+	if err := m.stateStore.DeleteDeployment(deploymentID); err != nil {
+		// Log error but don't fail
+		fmt.Printf("warning: failed to delete deployment state %s: %v\n", deploymentID, err)
+	}
+
+	// Remove from active deployments
+	m.removeDeployment(deploymentID)
+
+	return nil
+}
+
+// removeDeployment removes a deployment from the active deployments map.
+func (m *manager) removeDeployment(deploymentID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if dc, ok := m.deployments[deploymentID]; ok {
+		if dc.cancelFunc != nil {
+			dc.cancelFunc()
+		}
+		delete(m.deployments, deploymentID)
+	}
+}
+
+// Reconcile reconciles local state with running containers on startup.
+func (m *manager) Reconcile(ctx context.Context) error {
+	// Load persisted deployments
+	persistedDeployments, err := m.stateStore.ListDeployments()
+	if err != nil {
+		return fmt.Errorf("failed to load persisted deployments: %w", err)
+	}
+
+	// List all Narvana-managed containers
+	containers, err := m.podmanClient.ListContainers(ctx, map[string]string{
+		"label": "narvana.managed=true",
+	})
+	if err != nil {
+		return fmt.Errorf("failed to list containers: %w", err)
+	}
+
+	// Build a map of container names to container info
+	containerMap := make(map[string]*podman.ContainerInfo)
+	for _, c := range containers {
+		containerMap[c.Name] = c
+	}
+
+	// Reconcile each persisted deployment
+	for _, ds := range persistedDeployments {
+		containerName := podman.ContainerNameFromDeploymentID(ds.DeploymentID)
+		container, exists := containerMap[containerName]
+
+		if !exists {
+			// Container doesn't exist - mark deployment as failed if it was running
+			if ds.Status == models.StatusRunning || ds.Status == models.StatusStarting {
+				ds.Status = models.StatusFailed
+				ds.UpdatedAt = time.Now()
+				_ = m.stateStore.SaveDeployment(ds)
+			}
+			continue
+		}
+
+		// Container exists - update state and resume management
+		deployCtx, cancel := context.WithCancel(context.Background())
+		dc := &deploymentContext{
+			state:      ds,
+			cancelFunc: cancel,
+		}
+
+		// Update container ID if different
+		if ds.ContainerID != container.ID {
+			ds.ContainerID = container.ID
+			ds.UpdatedAt = time.Now()
+			_ = m.stateStore.SaveDeployment(ds)
+		}
+
+		// Register deployment
+		m.mu.Lock()
+		m.deployments[ds.DeploymentID] = dc
+		m.mu.Unlock()
+
+		// Update status based on container state
+		switch container.State {
+		case "running":
+			if ds.Status != models.StatusRunning {
+				ds.Status = models.StatusRunning
+				ds.UpdatedAt = time.Now()
+				_ = m.stateStore.SaveDeployment(ds)
+			}
+			// Resume log capture
+			_ = m.logStreamer.StartCapture(ds.DeploymentID, container.ID)
+			// Resume health check if configured
+			if ds.Config.HealthCheck != nil {
+				_ = m.healthChecker.RegisterDeployment(ds.DeploymentID, ds.Config.HealthCheck)
+			}
+			// Resume monitoring
+			m.wg.Add(1)
+			go func(ctx context.Context, dc *deploymentContext) {
+				defer m.wg.Done()
+				m.monitorContainer(ctx, dc)
+			}(deployCtx, dc)
+
+		case "exited", "stopped", "dead":
+			// Container has stopped - attempt restart or mark as failed
+			m.wg.Add(1)
+			go func(ctx context.Context, dc *deploymentContext) {
+				defer m.wg.Done()
+				m.handleContainerExit(ctx, dc)
+			}(deployCtx, dc)
+		}
+
+		// Remove from container map (processed)
+		delete(containerMap, containerName)
+	}
+
+	// Clean up orphaned containers (exist but not tracked)
+	for _, container := range containerMap {
+		deploymentID := podman.DeploymentIDFromContainerName(container.Name)
+		if deploymentID != "" {
+			// This is a Narvana container but not tracked - clean it up
+			_ = m.podmanClient.StopContainer(ctx, container.ID, 10*time.Second)
+			_ = m.podmanClient.RemoveContainer(ctx, container.ID, true)
+		}
+	}
+
+	return nil
+}
+
+// Shutdown gracefully shuts down the manager.
+func (m *manager) Shutdown(ctx context.Context) error {
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return nil
+	}
+	m.shuttingDown = true
+	close(m.shutdownCh)
+	m.mu.Unlock()
+
+	// Wait for all goroutines to finish or context to expire
+	done := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
