@@ -2,6 +2,9 @@
 package models
 
 import (
+	"fmt"
+	"runtime"
+	"strings"
 	"time"
 )
 
@@ -14,6 +17,122 @@ const (
 	// BuildTypePureNix represents a pure Nix closure deployment.
 	BuildTypePureNix BuildType = "pure-nix"
 )
+
+// SourceType represents the type of source for a service.
+type SourceType string
+
+const (
+	// SourceTypeGit represents a git repository built via Nix flake.
+	SourceTypeGit SourceType = "git"
+	// SourceTypeFlake represents a direct flake URI (e.g., nixpkgs#redis).
+	SourceTypeFlake SourceType = "flake"
+	// SourceTypeImage represents a pre-built OCI image.
+	SourceTypeImage SourceType = "image"
+)
+
+// ServiceSource contains the source configuration for a service deployment.
+type ServiceSource struct {
+	// SourceType indicates which source type is configured
+	SourceType SourceType `json:"source_type"`
+
+	// Git source fields (SourceTypeGit)
+	GitRepo     string `json:"git_repo,omitempty"`
+	GitRef      string `json:"git_ref,omitempty"`
+	FlakeOutput string `json:"flake_output,omitempty"`
+
+	// Flake source (SourceTypeFlake)
+	FlakeURI string `json:"flake_uri,omitempty"`
+
+	// Image source (SourceTypeImage)
+	Image string `json:"image,omitempty"`
+}
+
+// GetCurrentSystem returns the Nix system string for the current platform.
+func GetCurrentSystem() string {
+	switch runtime.GOARCH {
+	case "amd64":
+		switch runtime.GOOS {
+		case "linux":
+			return "x86_64-linux"
+		case "darwin":
+			return "x86_64-darwin"
+		}
+	case "arm64":
+		switch runtime.GOOS {
+		case "linux":
+			return "aarch64-linux"
+		case "darwin":
+			return "aarch64-darwin"
+		}
+	}
+	return "x86_64-linux" // default
+}
+
+// BuildFlakeURI constructs a flake URI for git sources.
+// For git sources, this combines git_repo, git_ref, and flake_output.
+// For flake sources, this returns the flake_uri directly.
+func (s *ServiceSource) BuildFlakeURI() string {
+	switch s.SourceType {
+	case SourceTypeGit:
+		return buildFlakeURIFromGit(s.GitRepo, s.GitRef, s.FlakeOutput)
+	case SourceTypeFlake:
+		return s.FlakeURI
+	default:
+		return ""
+	}
+}
+
+// buildFlakeURIFromGit constructs a Nix flake URI from git repo components.
+func buildFlakeURIFromGit(gitRepo, gitRef, flakeOutput string) string {
+	// Handle different git host formats
+	repo := gitRepo
+
+	// Remove protocol prefix if present
+	repo = strings.TrimPrefix(repo, "https://")
+	repo = strings.TrimPrefix(repo, "http://")
+
+	// Convert to flake URI format based on host
+	var flakeRef string
+	switch {
+	case strings.HasPrefix(repo, "github.com/"):
+		// github.com/owner/repo -> github:owner/repo
+		path := strings.TrimPrefix(repo, "github.com/")
+		path = strings.TrimSuffix(path, ".git")
+		flakeRef = fmt.Sprintf("github:%s", path)
+	case strings.HasPrefix(repo, "gitlab.com/"):
+		// gitlab.com/owner/repo -> gitlab:owner/repo
+		path := strings.TrimPrefix(repo, "gitlab.com/")
+		path = strings.TrimSuffix(path, ".git")
+		flakeRef = fmt.Sprintf("gitlab:%s", path)
+	default:
+		// Generic git URL -> git+https://...
+		flakeRef = fmt.Sprintf("git+https://%s", repo)
+	}
+
+	// Append git ref if not "main" or "master"
+	if gitRef != "" && gitRef != "main" && gitRef != "master" {
+		flakeRef = fmt.Sprintf("%s/%s", flakeRef, gitRef)
+	}
+
+	// Append flake output
+	if flakeOutput != "" {
+		flakeRef = fmt.Sprintf("%s#%s", flakeRef, flakeOutput)
+	}
+
+	return flakeRef
+}
+
+// ApplyDefaults applies default values for git source fields.
+func (s *ServiceSource) ApplyDefaults() {
+	if s.SourceType == SourceTypeGit {
+		if s.GitRef == "" {
+			s.GitRef = "main"
+		}
+		if s.FlakeOutput == "" {
+			s.FlakeOutput = fmt.Sprintf("packages.%s.default", GetCurrentSystem())
+		}
+	}
+}
 
 // Status represents the current state of a deployment.
 type Status string
@@ -71,6 +190,12 @@ type DeploymentState struct {
 	RestartCount int           `json:"restart_count"`
 	CreatedAt    time.Time     `json:"created_at"`
 	UpdatedAt    time.Time     `json:"updated_at"`
+
+	// BuildInfo contains information about the build result
+	BuildInfo *BuildInfo `json:"build_info,omitempty"`
+
+	// ErrorMessage contains error details if the deployment failed
+	ErrorMessage string `json:"error_message,omitempty"`
 }
 
 // DeploymentStatus represents the current status of a deployment for API responses.
@@ -90,6 +215,24 @@ type DeployRequest struct {
 	BuildType    BuildType         `json:"build_type"`
 	Config       RuntimeConfig     `json:"config"`
 	Secrets      map[string]string `json:"secrets,omitempty"`
+
+	// Source configuration for the service
+	Source *ServiceSource `json:"source,omitempty"`
+
+	// AppEnvVars contains app-level environment variables to merge with service-level
+	AppEnvVars map[string]string `json:"app_env_vars,omitempty"`
+}
+
+// BuildInfo contains information about the build result.
+type BuildInfo struct {
+	// CommitSHA is the resolved git commit SHA for git sources
+	CommitSHA string `json:"commit_sha,omitempty"`
+	// FlakeLockInfo contains flake lock information for flake sources
+	FlakeLockInfo string `json:"flake_lock_info,omitempty"`
+	// StorePath is the Nix store path for the built artifact
+	StorePath string `json:"store_path,omitempty"`
+	// ImageDigest is the image digest for OCI images
+	ImageDigest string `json:"image_digest,omitempty"`
 }
 
 
