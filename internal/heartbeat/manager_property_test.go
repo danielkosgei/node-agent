@@ -47,6 +47,21 @@ func (m *MockNixFetcher) VerifySignature(storePath string) error {
 	return nil
 }
 
+func (m *MockNixFetcher) BuildFromGit(ctx context.Context, gitRepo, gitRef, flakeOutput string) (*nix.BuildResult, error) {
+	return &nix.BuildResult{
+		StorePath:     "/nix/store/mock-hash-mock-package",
+		CommitSHA:     "abc123def456",
+		FlakeLockInfo: `{"locked": {"type": "github"}}`,
+	}, nil
+}
+
+func (m *MockNixFetcher) BuildFromFlake(ctx context.Context, flakeURI string) (*nix.BuildResult, error) {
+	return &nix.BuildResult{
+		StorePath:     "/nix/store/mock-hash-mock-package",
+		FlakeLockInfo: `{"locked": {"type": "github"}}`,
+	}, nil
+}
+
 // Ensure MockNixFetcher implements nix.Fetcher
 var _ nix.Fetcher = (*MockNixFetcher)(nil)
 
