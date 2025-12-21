@@ -313,12 +313,12 @@ type ControlPlaneClientWrapper struct {
 
 // ControlPlaneClient is the interface for a control plane client that can be gracefully shut down.
 type ControlPlaneClient interface {
-	GracefulShutdown(ctx context.Context, info interface{}) error
+	GracefulShutdownInterface(ctx context.Context, info interface{}) error
 }
 
 // NodeInfoProvider provides node information for the draining heartbeat.
 type NodeInfoProvider interface {
-	GetNodeInfo() interface{}
+	GetNodeInfoInterface() interface{}
 }
 
 // NewControlPlaneClientWrapper creates a new ControlPlaneClientWrapper.
@@ -339,7 +339,7 @@ func (w *ControlPlaneClientWrapper) Name() string {
 func (w *ControlPlaneClientWrapper) Shutdown(ctx context.Context) error {
 	var info interface{}
 	if w.nodeInfo != nil {
-		info = w.nodeInfo.GetNodeInfo()
+		info = w.nodeInfo.GetNodeInfoInterface()
 	}
-	return w.client.GracefulShutdown(ctx, info)
+	return w.client.GracefulShutdownInterface(ctx, info)
 }
