@@ -109,6 +109,9 @@ func (s *AgentServer) Deploy(ctx context.Context, req *pb.DeployRequest) (*pb.De
 			code = codes.InvalidArgument
 		case errors.Is(err, deployment.ErrShuttingDown):
 			code = codes.Unavailable
+		case errors.Is(err, deployment.ErrCapacityExhausted):
+			// Return RESOURCE_EXHAUSTED when at capacity (Requirement 14.2, 14.3)
+			code = codes.ResourceExhausted
 		}
 		return &pb.DeployResponse{
 			Success: false,
