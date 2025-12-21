@@ -1,0 +1,26 @@
+[Unit]
+Description=Narvana Node Agent
+After=network.target podman.socket
+Requires=podman.socket
+
+[Service]
+Type=simple
+User=narvana
+Group=narvana
+WorkingDirectory=/opt/narvana/node-agent
+ExecStart=/opt/narvana/node-agent/bin/agent
+Restart=always
+RestartSec=5
+
+# Environment
+EnvironmentFile=/etc/narvana/node-agent.env
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/narvana
+
+[Install]
+WantedBy=multi-user.target
