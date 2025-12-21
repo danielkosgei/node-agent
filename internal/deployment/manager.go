@@ -27,6 +27,7 @@ var (
 	ErrShuttingDown           = errors.New("manager is shutting down")
 	ErrInvalidSourceType      = errors.New("invalid source type")
 	ErrMissingSource          = errors.New("source configuration is required for source-based deployment")
+	ErrCapacityExhausted      = errors.New("capacity exhausted: no available deployment slots")
 )
 
 // Manager defines the interface for deployment lifecycle management.
@@ -43,20 +44,30 @@ type Manager interface {
 	Reconcile(ctx context.Context) error
 	// Shutdown gracefully shuts down the manager.
 	Shutdown(ctx context.Context) error
+	// ActiveDeployments returns the current number of active deployments.
+	ActiveDeployments() int32
+	// AvailableSlots returns the number of available deployment slots.
+	AvailableSlots() int32
+	// MaxSlots returns the maximum number of concurrent deployments.
+	MaxSlots() int32
+	// HasCapacity returns true if there is at least one available slot.
+	HasCapacity() bool
 }
 
 // ManagerConfig holds configuration for the deployment manager.
 type ManagerConfig struct {
-	MaxRestarts int
-	StopTimeout time.Duration
+	MaxRestarts              int
+	StopTimeout              time.Duration
+	MaxConcurrentDeployments int
 }
 
 
 // DefaultManagerConfig returns a ManagerConfig with default values.
 func DefaultManagerConfig() ManagerConfig {
 	return ManagerConfig{
-		MaxRestarts: 3,
-		StopTimeout: 30 * time.Second,
+		MaxRestarts:              3,
+		StopTimeout:              30 * time.Second,
+		MaxConcurrentDeployments: 10,
 	}
 }
 
@@ -72,6 +83,11 @@ type manager struct {
 	// deployments tracks active deployments by ID
 	deployments map[string]*deploymentContext
 	mu          sync.RWMutex
+
+	// capacity tracking
+	maxSlots          int32
+	activeDeployments int32
+	capacityMu        sync.RWMutex
 
 	// shutdown coordination
 	shuttingDown bool
@@ -95,15 +111,21 @@ func NewManager(
 	nixFetcher nix.Fetcher,
 	logStreamer logs.Streamer,
 ) Manager {
+	maxSlots := int32(config.MaxConcurrentDeployments)
+	if maxSlots <= 0 {
+		maxSlots = 10 // Default to 10 if invalid
+	}
 	return &manager{
-		config:        config,
-		podmanClient:  podmanClient,
-		stateStore:    stateStore,
-		healthChecker: healthChecker,
-		nixFetcher:    nixFetcher,
-		logStreamer:   logStreamer,
-		deployments:   make(map[string]*deploymentContext),
-		shutdownCh:    make(chan struct{}),
+		config:            config,
+		podmanClient:      podmanClient,
+		stateStore:        stateStore,
+		healthChecker:     healthChecker,
+		nixFetcher:        nixFetcher,
+		logStreamer:       logStreamer,
+		deployments:       make(map[string]*deploymentContext),
+		maxSlots:          maxSlots,
+		activeDeployments: 0,
+		shutdownCh:        make(chan struct{}),
 	}
 }
 
@@ -127,6 +149,60 @@ func (m *manager) ListDeployments() []*models.DeploymentStatus {
 	}
 
 	return statuses
+}
+
+// ActiveDeployments returns the current number of active deployments.
+func (m *manager) ActiveDeployments() int32 {
+	m.capacityMu.RLock()
+	defer m.capacityMu.RUnlock()
+	return m.activeDeployments
+}
+
+// AvailableSlots returns the number of available deployment slots.
+// This equals MaxSlots - ActiveDeployments.
+func (m *manager) AvailableSlots() int32 {
+	m.capacityMu.RLock()
+	defer m.capacityMu.RUnlock()
+	return m.maxSlots - m.activeDeployments
+}
+
+// MaxSlots returns the maximum number of concurrent deployments.
+func (m *manager) MaxSlots() int32 {
+	m.capacityMu.RLock()
+	defer m.capacityMu.RUnlock()
+	return m.maxSlots
+}
+
+// HasCapacity returns true if there is at least one available slot.
+func (m *manager) HasCapacity() bool {
+	m.capacityMu.RLock()
+	defer m.capacityMu.RUnlock()
+	return m.activeDeployments < m.maxSlots
+}
+
+// reserveSlot attempts to reserve a deployment slot.
+// Returns ErrCapacityExhausted if no slots are available.
+func (m *manager) reserveSlot() error {
+	m.capacityMu.Lock()
+	defer m.capacityMu.Unlock()
+
+	if m.activeDeployments >= m.maxSlots {
+		return ErrCapacityExhausted
+	}
+
+	m.activeDeployments++
+	return nil
+}
+
+// releaseSlot releases a deployment slot.
+// It decrements the active deployment count, but never below zero.
+func (m *manager) releaseSlot() {
+	m.capacityMu.Lock()
+	defer m.capacityMu.Unlock()
+
+	if m.activeDeployments > 0 {
+		m.activeDeployments--
+	}
 }
 
 // GetStatus returns the current status of a deployment.
@@ -171,6 +247,11 @@ func (m *manager) Deploy(ctx context.Context, req *models.DeployRequest) error {
 	}
 	m.mu.RUnlock()
 
+	// Check and reserve capacity (Requirement 14.1, 14.2, 14.3)
+	if err := m.reserveSlot(); err != nil {
+		return err
+	}
+
 	// Create initial deployment state
 	now := time.Now()
 	deployState := &models.DeploymentState{
@@ -199,6 +280,7 @@ func (m *manager) Deploy(ctx context.Context, req *models.DeployRequest) error {
 	// Persist initial state
 	if err := m.stateStore.SaveDeployment(deployState); err != nil {
 		m.removeDeployment(req.DeploymentID)
+		m.releaseSlot() // Release the reserved slot on failure
 		return fmt.Errorf("failed to save deployment state: %w", err)
 	}
 
@@ -729,6 +811,9 @@ func (m *manager) failDeployment(dc *deploymentContext, message string) {
 
 	// Persist failed state
 	_ = m.stateStore.SaveDeployment(dc.state)
+
+	// Release the capacity slot (Requirement 14.4)
+	m.releaseSlot()
 }
 
 // monitorContainer monitors a container for unexpected exits and handles restarts.
@@ -897,6 +982,9 @@ func (m *manager) Stop(ctx context.Context, deploymentID string) error {
 	// Remove from active deployments
 	m.removeDeployment(deploymentID)
 
+	// Release the capacity slot (Requirement 14.4)
+	m.releaseSlot()
+
 	return nil
 }
 
@@ -1012,6 +1100,15 @@ func (m *manager) Reconcile(ctx context.Context) error {
 			_ = m.podmanClient.RemoveContainer(ctx, container.ID, true)
 		}
 	}
+
+	// Update capacity tracking based on reconciled deployments (Requirement 14.1)
+	m.mu.RLock()
+	activeCount := int32(len(m.deployments))
+	m.mu.RUnlock()
+
+	m.capacityMu.Lock()
+	m.activeDeployments = activeCount
+	m.capacityMu.Unlock()
 
 	return nil
 }
