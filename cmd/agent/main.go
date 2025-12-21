@@ -171,8 +171,9 @@ func initializeComponents(cfg *config.Config) (*agentComponents, error) {
 	// Initialize deployment manager
 	deploymentMgr := deployment.NewManager(
 		deployment.ManagerConfig{
-			MaxRestarts: cfg.MaxRestarts,
-			StopTimeout: cfg.ShutdownTimeout,
+			MaxRestarts:              cfg.MaxRestarts,
+			StopTimeout:              cfg.ShutdownTimeout,
+			MaxConcurrentDeployments: cfg.MaxConcurrentDeployments,
 		},
 		podmanClient,
 		stateStore,
@@ -184,8 +185,8 @@ func initializeComponents(cfg *config.Config) (*agentComponents, error) {
 	// Get node address for heartbeat
 	nodeAddr := getNodeAddress()
 
-	// Initialize heartbeat manager
-	heartbeatMgr := heartbeat.NewHeartbeatManager(
+	// Initialize heartbeat manager with capacity provider (Requirement 14.5)
+	heartbeatMgr := heartbeat.NewHeartbeatManagerWithCapacity(
 		&heartbeat.Config{
 			NodeID:            cfg.NodeID,
 			Hostname:          cfg.Hostname,
@@ -196,6 +197,7 @@ func initializeComponents(cfg *config.Config) (*agentComponents, error) {
 		},
 		resourceColl,
 		nixFetcher,
+		deploymentMgr,
 	)
 
 	return &agentComponents{
