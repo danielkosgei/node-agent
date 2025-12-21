@@ -11,17 +11,18 @@ import (
 
 // Config holds all configuration for the node agent.
 type Config struct {
-	NodeID            string        `json:"node_id"`
-	Hostname          string        `json:"hostname"`
-	GRPCPort          int           `json:"grpc_port"`
-	ControlPlaneAddr  string        `json:"control_plane_addr"`
-	AtticURL          string        `json:"attic_url"`
-	OCIRegistryURL    string        `json:"oci_registry_url"`
-	PodmanSocket      string        `json:"podman_socket"`
-	StateDir          string        `json:"state_dir"`
-	HeartbeatInterval time.Duration `json:"heartbeat_interval"`
-	ShutdownTimeout   time.Duration `json:"shutdown_timeout"`
-	MaxRestarts       int           `json:"max_restarts"`
+	NodeID                   string        `json:"node_id"`
+	Hostname                 string        `json:"hostname"`
+	GRPCPort                 int           `json:"grpc_port"`
+	ControlPlaneAddr         string        `json:"control_plane_addr"`
+	AtticURL                 string        `json:"attic_url"`
+	OCIRegistryURL           string        `json:"oci_registry_url"`
+	PodmanSocket             string        `json:"podman_socket"`
+	StateDir                 string        `json:"state_dir"`
+	HeartbeatInterval        time.Duration `json:"heartbeat_interval"`
+	ShutdownTimeout          time.Duration `json:"shutdown_timeout"`
+	MaxRestarts              int           `json:"max_restarts"`
+	MaxConcurrentDeployments int           `json:"max_concurrent_deployments"`
 }
 
 // ValidationError represents a configuration validation error.
@@ -67,17 +68,18 @@ func (l *ConfigLoader) defaults() *Config {
 	uid := os.Getuid()
 
 	return &Config{
-		NodeID:            "",
-		Hostname:          hostname,
-		GRPCPort:          9090,
-		ControlPlaneAddr:  "",
-		AtticURL:          "",
-		OCIRegistryURL:    "",
-		PodmanSocket:      fmt.Sprintf("/run/user/%d/podman/podman.sock", uid),
-		StateDir:          "/var/lib/narvana-agent",
-		HeartbeatInterval: 10 * time.Second,
-		ShutdownTimeout:   30 * time.Second,
-		MaxRestarts:       3,
+		NodeID:                   "",
+		Hostname:                 hostname,
+		GRPCPort:                 9090,
+		ControlPlaneAddr:         "",
+		AtticURL:                 "",
+		OCIRegistryURL:           "",
+		PodmanSocket:             fmt.Sprintf("/run/user/%d/podman/podman.sock", uid),
+		StateDir:                 "/var/lib/narvana-agent",
+		HeartbeatInterval:        10 * time.Second,
+		ShutdownTimeout:          30 * time.Second,
+		MaxRestarts:              3,
+		MaxConcurrentDeployments: 10,
 	}
 }
 
@@ -90,17 +92,18 @@ func (l *ConfigLoader) loadFromFile(path string, cfg *Config) error {
 
 	// Use a temporary struct for JSON unmarshaling with duration as strings
 	type jsonConfig struct {
-		NodeID            string `json:"node_id"`
-		Hostname          string `json:"hostname"`
-		GRPCPort          int    `json:"grpc_port"`
-		ControlPlaneAddr  string `json:"control_plane_addr"`
-		AtticURL          string `json:"attic_url"`
-		OCIRegistryURL    string `json:"oci_registry_url"`
-		PodmanSocket      string `json:"podman_socket"`
-		StateDir          string `json:"state_dir"`
-		HeartbeatInterval string `json:"heartbeat_interval"`
-		ShutdownTimeout   string `json:"shutdown_timeout"`
-		MaxRestarts       int    `json:"max_restarts"`
+		NodeID                   string `json:"node_id"`
+		Hostname                 string `json:"hostname"`
+		GRPCPort                 int    `json:"grpc_port"`
+		ControlPlaneAddr         string `json:"control_plane_addr"`
+		AtticURL                 string `json:"attic_url"`
+		OCIRegistryURL           string `json:"oci_registry_url"`
+		PodmanSocket             string `json:"podman_socket"`
+		StateDir                 string `json:"state_dir"`
+		HeartbeatInterval        string `json:"heartbeat_interval"`
+		ShutdownTimeout          string `json:"shutdown_timeout"`
+		MaxRestarts              int    `json:"max_restarts"`
+		MaxConcurrentDeployments int    `json:"max_concurrent_deployments"`
 	}
 
 	var jc jsonConfig
@@ -150,6 +153,9 @@ func (l *ConfigLoader) loadFromFile(path string, cfg *Config) error {
 	if jc.MaxRestarts != 0 {
 		cfg.MaxRestarts = jc.MaxRestarts
 	}
+	if jc.MaxConcurrentDeployments != 0 {
+		cfg.MaxConcurrentDeployments = jc.MaxConcurrentDeployments
+	}
 
 	return nil
 }
@@ -195,6 +201,11 @@ func (l *ConfigLoader) loadFromEnv(cfg *Config) {
 	if v := os.Getenv("AGENT_MAX_RESTARTS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			cfg.MaxRestarts = n
+		}
+	}
+	if v := os.Getenv("AGENT_MAX_CONCURRENT_DEPLOYMENTS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.MaxConcurrentDeployments = n
 		}
 	}
 }
