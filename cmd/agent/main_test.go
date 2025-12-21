@@ -17,6 +17,7 @@ import (
 	"github.com/narvanalabs/node-agent/internal/health"
 	"github.com/narvanalabs/node-agent/internal/logs"
 	"github.com/narvanalabs/node-agent/internal/models"
+	"github.com/narvanalabs/node-agent/internal/nix"
 	"github.com/narvanalabs/node-agent/internal/podman"
 	"github.com/narvanalabs/node-agent/internal/state"
 )
@@ -139,6 +140,25 @@ func (m *mockNixFetcher) ListCachedPaths() ([]string, error) {
 
 func (m *mockNixFetcher) VerifySignature(storePath string) error {
 	return nil
+}
+
+func (m *mockNixFetcher) BuildFromGit(ctx context.Context, gitRepo, gitRef, flakeOutput string) (*nix.BuildResult, error) {
+	storePath := "/nix/store/mock-hash-mock-package"
+	m.cached[storePath] = true
+	return &nix.BuildResult{
+		StorePath:     storePath,
+		CommitSHA:     "abc123def456",
+		FlakeLockInfo: `{"locked": {"type": "github"}}`,
+	}, nil
+}
+
+func (m *mockNixFetcher) BuildFromFlake(ctx context.Context, flakeURI string) (*nix.BuildResult, error) {
+	storePath := "/nix/store/mock-hash-mock-package"
+	m.cached[storePath] = true
+	return &nix.BuildResult{
+		StorePath:     storePath,
+		FlakeLockInfo: `{"locked": {"type": "github"}}`,
+	}, nil
 }
 
 // testServer holds the test gRPC server and client.
