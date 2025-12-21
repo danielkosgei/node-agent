@@ -23,7 +23,20 @@ var (
 	ErrSignatureInvalid  = errors.New("closure signature is invalid")
 	ErrSignatureMissing  = errors.New("closure signature is missing")
 	ErrInvalidStorePath  = errors.New("invalid Nix store path")
+	ErrBuildFailed       = errors.New("nix build failed")
+	ErrGitCloneFailed    = errors.New("git clone failed")
+	ErrInvalidFlakeURI   = errors.New("invalid flake URI")
 )
+
+// BuildResult contains the result of a nix build operation.
+type BuildResult struct {
+	// StorePath is the Nix store path of the built artifact
+	StorePath string
+	// CommitSHA is the resolved git commit SHA (for git sources)
+	CommitSHA string
+	// FlakeLockInfo contains the flake lock information (for flake sources)
+	FlakeLockInfo string
+}
 
 // Fetcher defines the interface for Nix closure operations.
 type Fetcher interface {
@@ -38,6 +51,13 @@ type Fetcher interface {
 
 	// VerifySignature verifies the cryptographic signature of a store path.
 	VerifySignature(storePath string) error
+
+	// BuildFromGit builds a flake from a git repository.
+	// It clones the repo at the specified ref, builds the flake output, and returns the result.
+	BuildFromGit(ctx context.Context, gitRepo, gitRef, flakeOutput string) (*BuildResult, error)
+
+	// BuildFromFlake builds directly from a flake URI.
+	BuildFromFlake(ctx context.Context, flakeURI string) (*BuildResult, error)
 }
 
 // AtticConfig holds configuration for the Attic fetcher.
@@ -408,4 +428,174 @@ func extractStorePathHash(path string) string {
 	}
 
 	return name[:32]
+}
+
+
+// BuildFromGit builds a flake from a git repository.
+// It constructs a flake URI from the git repo components and builds it.
+func (f *AtticFetcher) BuildFromGit(ctx context.Context, gitRepo, gitRef, flakeOutput string) (*BuildResult, error) {
+	if gitRepo == "" {
+		return nil, fmt.Errorf("%w: git_repo is required", ErrBuildFailed)
+	}
+
+	// Apply defaults
+	if gitRef == "" {
+		gitRef = "main"
+	}
+	if flakeOutput == "" {
+		flakeOutput = "packages.x86_64-linux.default"
+	}
+
+	// Construct the flake URI
+	flakeURI := buildFlakeURIFromGit(gitRepo, gitRef, flakeOutput)
+
+	// Build the flake
+	result, err := f.BuildFromFlake(ctx, flakeURI)
+	if err != nil {
+		return nil, err
+	}
+
+	// Get the commit SHA by resolving the git ref
+	commitSHA, err := f.resolveGitCommit(ctx, gitRepo, gitRef)
+	if err != nil {
+		// Log warning but don't fail - the build succeeded
+		fmt.Printf("warning: failed to resolve git commit for %s@%s: %v\n", gitRepo, gitRef, err)
+	} else {
+		result.CommitSHA = commitSHA
+	}
+
+	return result, nil
+}
+
+// BuildFromFlake builds directly from a flake URI.
+func (f *AtticFetcher) BuildFromFlake(ctx context.Context, flakeURI string) (*BuildResult, error) {
+	if flakeURI == "" {
+		return nil, fmt.Errorf("%w: flake_uri is required", ErrInvalidFlakeURI)
+	}
+
+	// Run nix build
+	cmd := exec.CommandContext(ctx, "nix", "build", "--no-link", "--print-out-paths", flakeURI)
+	cmd.Env = append(os.Environ(), "NIX_CONFIG=experimental-features = nix-command flakes")
+
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: %s", ErrBuildFailed, err, string(output))
+	}
+
+	// Parse the store path from output
+	storePath := strings.TrimSpace(string(output))
+	if storePath == "" {
+		return nil, fmt.Errorf("%w: no store path in output", ErrBuildFailed)
+	}
+
+	// If multiple paths, take the first one
+	if lines := strings.Split(storePath, "\n"); len(lines) > 0 {
+		storePath = strings.TrimSpace(lines[0])
+	}
+
+	// Get flake lock info
+	flakeLockInfo, err := f.getFlakeLockInfo(ctx, flakeURI)
+	if err != nil {
+		// Log warning but don't fail
+		fmt.Printf("warning: failed to get flake lock info for %s: %v\n", flakeURI, err)
+	}
+
+	return &BuildResult{
+		StorePath:     storePath,
+		FlakeLockInfo: flakeLockInfo,
+	}, nil
+}
+
+// buildFlakeURIFromGit constructs a Nix flake URI from git repo components.
+func buildFlakeURIFromGit(gitRepo, gitRef, flakeOutput string) string {
+	// Handle different git host formats
+	repo := gitRepo
+
+	// Remove protocol prefix if present
+	repo = strings.TrimPrefix(repo, "https://")
+	repo = strings.TrimPrefix(repo, "http://")
+
+	// Convert to flake URI format based on host
+	var flakeRef string
+	switch {
+	case strings.HasPrefix(repo, "github.com/"):
+		// github.com/owner/repo -> github:owner/repo
+		path := strings.TrimPrefix(repo, "github.com/")
+		path = strings.TrimSuffix(path, ".git")
+		flakeRef = fmt.Sprintf("github:%s", path)
+	case strings.HasPrefix(repo, "gitlab.com/"):
+		// gitlab.com/owner/repo -> gitlab:owner/repo
+		path := strings.TrimPrefix(repo, "gitlab.com/")
+		path = strings.TrimSuffix(path, ".git")
+		flakeRef = fmt.Sprintf("gitlab:%s", path)
+	default:
+		// Generic git URL -> git+https://...
+		flakeRef = fmt.Sprintf("git+https://%s", repo)
+	}
+
+	// Append git ref if not "main" or "master"
+	if gitRef != "" && gitRef != "main" && gitRef != "master" {
+		flakeRef = fmt.Sprintf("%s/%s", flakeRef, gitRef)
+	}
+
+	// Append flake output
+	if flakeOutput != "" {
+		flakeRef = fmt.Sprintf("%s#%s", flakeRef, flakeOutput)
+	}
+
+	return flakeRef
+}
+
+// resolveGitCommit resolves a git ref to a commit SHA.
+func (f *AtticFetcher) resolveGitCommit(ctx context.Context, gitRepo, gitRef string) (string, error) {
+	// Construct the git URL
+	gitURL := gitRepo
+	if !strings.HasPrefix(gitURL, "https://") && !strings.HasPrefix(gitURL, "git@") {
+		gitURL = "https://" + gitURL
+	}
+
+	// Use git ls-remote to resolve the ref
+	cmd := exec.CommandContext(ctx, "git", "ls-remote", gitURL, gitRef)
+	output, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("git ls-remote failed: %w", err)
+	}
+
+	// Parse the output - format is "SHA\tref"
+	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
+	if len(lines) == 0 || lines[0] == "" {
+		// If no match, the ref might be a commit SHA already
+		if len(gitRef) == 40 {
+			return gitRef, nil
+		}
+		return "", fmt.Errorf("could not resolve ref %s", gitRef)
+	}
+
+	parts := strings.Fields(lines[0])
+	if len(parts) < 1 {
+		return "", fmt.Errorf("unexpected git ls-remote output")
+	}
+
+	return parts[0], nil
+}
+
+// getFlakeLockInfo retrieves the flake lock information for a flake URI.
+func (f *AtticFetcher) getFlakeLockInfo(ctx context.Context, flakeURI string) (string, error) {
+	// Extract the flake reference (without the output selector)
+	flakeRef := flakeURI
+	if idx := strings.Index(flakeURI, "#"); idx != -1 {
+		flakeRef = flakeURI[:idx]
+	}
+
+	// Run nix flake metadata to get lock info
+	cmd := exec.CommandContext(ctx, "nix", "flake", "metadata", "--json", flakeRef)
+	cmd.Env = append(os.Environ(), "NIX_CONFIG=experimental-features = nix-command flakes")
+
+	output, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("nix flake metadata failed: %w", err)
+	}
+
+	// Return the raw JSON as the lock info
+	return strings.TrimSpace(string(output)), nil
 }
