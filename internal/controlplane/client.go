@@ -101,10 +101,12 @@ type Client struct {
 	reconnectMu sync.Mutex
 
 	// For graceful shutdown
-	stopCh   chan struct{}
-	doneCh   chan struct{}
-	running  bool
-	runMu    sync.Mutex
+	stopCh     chan struct{}
+	doneCh     chan struct{}
+	running    bool
+	runMu      sync.Mutex
+	draining   bool
+	drainingMu sync.RWMutex
 }
 
 // NewClient creates a new ControlPlaneClient.
@@ -303,6 +305,44 @@ func (c *Client) Close() error {
 	return nil
 }
 
+// GracefulShutdown performs a graceful shutdown of the client.
+// It sends a final draining heartbeat to notify the control plane,
+// then closes the connection.
+// Requirements: 15.4, 15.5
+func (c *Client) GracefulShutdown(ctx context.Context, info *pb.NodeInfo) error {
+	c.logger.Info("initiating graceful shutdown")
+
+	// Set draining flag
+	c.drainingMu.Lock()
+	c.draining = true
+	c.drainingMu.Unlock()
+
+	// Send final draining heartbeat (Requirement 15.5)
+	if err := c.SendHeartbeat(ctx, info); err != nil {
+		c.logger.Warn("failed to send draining heartbeat", "error", err)
+		// Continue with shutdown even if heartbeat fails
+	} else {
+		c.logger.Info("sent draining heartbeat to control plane")
+	}
+
+	// Close the connection
+	return c.Close()
+}
+
+// IsDraining returns whether the client is in draining mode.
+func (c *Client) IsDraining() bool {
+	c.drainingMu.RLock()
+	defer c.drainingMu.RUnlock()
+	return c.draining
+}
+
+// SetDraining sets the draining flag.
+func (c *Client) SetDraining(draining bool) {
+	c.drainingMu.Lock()
+	defer c.drainingMu.Unlock()
+	c.draining = draining
+}
+
 
 // withAuthToken adds the auth token to the context metadata.
 func (c *Client) withAuthToken(ctx context.Context) context.Context {
@@ -366,12 +406,18 @@ func (c *Client) SendHeartbeat(ctx context.Context, info *pb.NodeInfo) error {
 		info.Id = nodeID
 	}
 
+	// Check if we're draining
+	c.drainingMu.RLock()
+	draining := c.draining
+	c.drainingMu.RUnlock()
+
 	ctx = c.withAuthToken(ctx)
 
 	req := &pb.HeartbeatRequest{
 		NodeId:    info.Id,
 		NodeInfo:  info,
 		Timestamp: timestamppb.Now(),
+		Draining:  draining,
 	}
 
 	resp, err := client.Heartbeat(ctx, req)
