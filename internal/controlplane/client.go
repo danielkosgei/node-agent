@@ -415,8 +415,9 @@ func (c *Client) SendHeartbeat(ctx context.Context, info *pb.NodeInfo) error {
 		return fmt.Errorf("not connected to control plane")
 	}
 
-	// Use the registered node ID
-	if info.Id == "" {
+	// Always use the registered node ID for heartbeats
+	// The control plane may have assigned a different ID during registration
+	if nodeID != "" {
 		info.Id = nodeID
 	}
 
