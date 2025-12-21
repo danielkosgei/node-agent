@@ -329,6 +329,20 @@ func (c *Client) GracefulShutdown(ctx context.Context, info *pb.NodeInfo) error 
 	return c.Close()
 }
 
+// GracefulShutdownInterface performs a graceful shutdown with an interface{} parameter.
+// This is used by the shutdown coordinator wrapper.
+func (c *Client) GracefulShutdownInterface(ctx context.Context, info interface{}) error {
+	if info == nil {
+		return c.GracefulShutdown(ctx, nil)
+	}
+	nodeInfo, ok := info.(*pb.NodeInfo)
+	if !ok {
+		c.logger.Warn("invalid node info type for graceful shutdown")
+		return c.GracefulShutdown(ctx, nil)
+	}
+	return c.GracefulShutdown(ctx, nodeInfo)
+}
+
 // IsDraining returns whether the client is in draining mode.
 func (c *Client) IsDraining() bool {
 	c.drainingMu.RLock()
