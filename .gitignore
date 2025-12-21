@@ -1,0 +1,18 @@
+# Build artifacts
+bin/
+
+# Agent state (created during dev)
+.agent-state/
+
+# Nix
+result
+result-*
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
