@@ -17,12 +17,14 @@ import (
 
 // NodeInfo contains information about this node for registration and heartbeats.
 type NodeInfo struct {
-	ID          string                   `json:"id"`
-	Hostname    string                   `json:"hostname"`
-	Address     string                   `json:"address"`
-	GRPCPort    int                      `json:"grpc_port"`
-	Resources   *resources.ResourceMetrics `json:"resources"`
-	CachedPaths []string                 `json:"cached_paths,omitempty"`
+	ID                string                     `json:"id"`
+	Hostname          string                     `json:"hostname"`
+	Address           string                     `json:"address"`
+	GRPCPort          int                        `json:"grpc_port"`
+	Resources         *resources.ResourceMetrics `json:"resources"`
+	CachedPaths       []string                   `json:"cached_paths,omitempty"`
+	AvailableSlots    int32                      `json:"available_slots"`
+	ActiveDeployments int32                      `json:"active_deployments"`
 }
 
 // HeartbeatMessage is the message sent to the control plane.
@@ -41,6 +43,14 @@ type RegistrationResponse struct {
 	Success bool   `json:"success"`
 	Message string `json:"message"`
 	NodeID  string `json:"node_id,omitempty"` // Assigned node ID if not provided
+}
+
+// CapacityProvider provides capacity information for heartbeats.
+type CapacityProvider interface {
+	// AvailableSlots returns the number of available deployment slots.
+	AvailableSlots() int32
+	// ActiveDeployments returns the current number of active deployments.
+	ActiveDeployments() int32
 }
 
 // Manager defines the interface for heartbeat management.
@@ -90,6 +100,7 @@ type HeartbeatManager struct {
 	config            *Config
 	resourceCollector resources.Collector
 	nixFetcher        nix.Fetcher
+	capacityProvider  CapacityProvider
 	httpClient        *http.Client
 
 	nodeInfo   *NodeInfo
@@ -129,6 +140,25 @@ func NewHeartbeatManager(
 			GRPCPort: config.GRPCPort,
 		},
 	}
+}
+
+// NewHeartbeatManagerWithCapacity creates a new HeartbeatManager with capacity tracking.
+func NewHeartbeatManagerWithCapacity(
+	config *Config,
+	resourceCollector resources.Collector,
+	nixFetcher nix.Fetcher,
+	capacityProvider CapacityProvider,
+) *HeartbeatManager {
+	mgr := NewHeartbeatManager(config, resourceCollector, nixFetcher)
+	mgr.capacityProvider = capacityProvider
+	return mgr
+}
+
+// SetCapacityProvider sets the capacity provider for the heartbeat manager.
+func (m *HeartbeatManager) SetCapacityProvider(provider CapacityProvider) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.capacityProvider = provider
 }
 
 
@@ -388,9 +418,18 @@ func (m *HeartbeatManager) updateNodeInfo() error {
 		}
 	}
 
+	// Get capacity information (Requirement 14.5)
+	var availableSlots, activeDeployments int32
+	if m.capacityProvider != nil {
+		availableSlots = m.capacityProvider.AvailableSlots()
+		activeDeployments = m.capacityProvider.ActiveDeployments()
+	}
+
 	m.mu.Lock()
 	m.nodeInfo.Resources = metrics
 	m.nodeInfo.CachedPaths = cachedPaths
+	m.nodeInfo.AvailableSlots = availableSlots
+	m.nodeInfo.ActiveDeployments = activeDeployments
 	m.mu.Unlock()
 
 	return nil
