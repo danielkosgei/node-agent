@@ -303,3 +303,43 @@ func (w *FuncWrapper) Name() string {
 func (w *FuncWrapper) Shutdown(ctx context.Context) error {
 	return w.fn(ctx)
 }
+
+// ControlPlaneClientWrapper wraps a control plane client for graceful shutdown.
+type ControlPlaneClientWrapper struct {
+	name     string
+	client   ControlPlaneClient
+	nodeInfo NodeInfoProvider
+}
+
+// ControlPlaneClient is the interface for a control plane client that can be gracefully shut down.
+type ControlPlaneClient interface {
+	GracefulShutdown(ctx context.Context, info interface{}) error
+}
+
+// NodeInfoProvider provides node information for the draining heartbeat.
+type NodeInfoProvider interface {
+	GetNodeInfo() interface{}
+}
+
+// NewControlPlaneClientWrapper creates a new ControlPlaneClientWrapper.
+func NewControlPlaneClientWrapper(name string, client ControlPlaneClient, nodeInfo NodeInfoProvider) *ControlPlaneClientWrapper {
+	return &ControlPlaneClientWrapper{
+		name:     name,
+		client:   client,
+		nodeInfo: nodeInfo,
+	}
+}
+
+// Name returns the component name.
+func (w *ControlPlaneClientWrapper) Name() string {
+	return w.name
+}
+
+// Shutdown gracefully shuts down the control plane client.
+func (w *ControlPlaneClientWrapper) Shutdown(ctx context.Context) error {
+	var info interface{}
+	if w.nodeInfo != nil {
+		info = w.nodeInfo.GetNodeInfo()
+	}
+	return w.client.GracefulShutdown(ctx, info)
+}
