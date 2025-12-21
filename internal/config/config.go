@@ -168,7 +168,7 @@ func (l *ConfigLoader) loadFromEnv(cfg *Config) {
 		}
 	}
 	if v := os.Getenv("AGENT_CONTROL_PLANE_ADDR"); v != "" {
-		cfg.ControlPlaneAddr = v
+		cfg.ControlPlaneAddr = normalizeURL(v)
 	}
 	if v := os.Getenv("AGENT_ATTIC_URL"); v != "" {
 		cfg.AtticURL = v
@@ -197,6 +197,22 @@ func (l *ConfigLoader) loadFromEnv(cfg *Config) {
 			cfg.MaxRestarts = n
 		}
 	}
+}
+
+// normalizeURL ensures the URL has a scheme (defaults to http://).
+func normalizeURL(addr string) string {
+	if addr == "" {
+		return addr
+	}
+	// If it already has a scheme, return as-is
+	if len(addr) >= 7 && addr[:7] == "http://" {
+		return addr
+	}
+	if len(addr) >= 8 && addr[:8] == "https://" {
+		return addr
+	}
+	// Default to http://
+	return "http://" + addr
 }
 
 // Validate validates the configuration and returns an error if required fields are missing.
