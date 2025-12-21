@@ -483,14 +483,21 @@ func (m *mockHealthChecker) GetHealth(deploymentID string) models.HealthStatus {
 
 // mockNixFetcher implements nix.Fetcher for testing.
 type mockNixFetcher struct {
-	cached    map[string]bool
-	fetchErr  error
-	verifyErr error
+	cached       map[string]bool
+	fetchErr     error
+	verifyErr    error
+	buildErr     error
+	buildResult  *nix.BuildResult
 }
 
 func newMockNixFetcher() *mockNixFetcher {
 	return &mockNixFetcher{
 		cached: make(map[string]bool),
+		buildResult: &nix.BuildResult{
+			StorePath:     "/nix/store/mock-hash-mock-package",
+			CommitSHA:     "abc123def456",
+			FlakeLockInfo: `{"locked": {"type": "github"}}`,
+		},
 	}
 }
 
@@ -516,6 +523,20 @@ func (m *mockNixFetcher) ListCachedPaths() ([]string, error) {
 
 func (m *mockNixFetcher) VerifySignature(storePath string) error {
 	return m.verifyErr
+}
+
+func (m *mockNixFetcher) BuildFromGit(ctx context.Context, gitRepo, gitRef, flakeOutput string) (*nix.BuildResult, error) {
+	if m.buildErr != nil {
+		return nil, m.buildErr
+	}
+	return m.buildResult, nil
+}
+
+func (m *mockNixFetcher) BuildFromFlake(ctx context.Context, flakeURI string) (*nix.BuildResult, error) {
+	if m.buildErr != nil {
+		return nil, m.buildErr
+	}
+	return m.buildResult, nil
 }
 
 // mockLogStreamer implements logs.Streamer for testing.

@@ -18,13 +18,15 @@ import (
 
 // Common errors returned by DeploymentManager operations.
 var (
-	ErrDeploymentNotFound    = errors.New("deployment not found")
-	ErrInvalidDeploymentID   = errors.New("invalid deployment ID")
-	ErrInvalidArtifact       = errors.New("invalid artifact")
-	ErrInvalidBuildType      = errors.New("invalid build type")
+	ErrDeploymentNotFound     = errors.New("deployment not found")
+	ErrInvalidDeploymentID    = errors.New("invalid deployment ID")
+	ErrInvalidArtifact        = errors.New("invalid artifact")
+	ErrInvalidBuildType       = errors.New("invalid build type")
 	ErrInvalidStateTransition = errors.New("invalid state transition")
-	ErrMaxRestartsExceeded   = errors.New("maximum restart attempts exceeded")
-	ErrShuttingDown          = errors.New("manager is shutting down")
+	ErrMaxRestartsExceeded    = errors.New("maximum restart attempts exceeded")
+	ErrShuttingDown           = errors.New("manager is shutting down")
+	ErrInvalidSourceType      = errors.New("invalid source type")
+	ErrMissingSource          = errors.New("source configuration is required for source-based deployment")
 )
 
 // Manager defines the interface for deployment lifecycle management.
@@ -215,6 +217,29 @@ func (m *manager) validateDeployRequest(req *models.DeployRequest) error {
 	if req.DeploymentID == "" {
 		return ErrInvalidDeploymentID
 	}
+
+	// If source is provided, validate source-based deployment
+	if req.Source != nil {
+		switch req.Source.SourceType {
+		case models.SourceTypeGit:
+			if req.Source.GitRepo == "" {
+				return fmt.Errorf("%w: git_repo is required for git source", ErrMissingSource)
+			}
+		case models.SourceTypeFlake:
+			if req.Source.FlakeURI == "" {
+				return fmt.Errorf("%w: flake_uri is required for flake source", ErrMissingSource)
+			}
+		case models.SourceTypeImage:
+			if req.Source.Image == "" {
+				return fmt.Errorf("%w: image is required for image source", ErrMissingSource)
+			}
+		default:
+			return fmt.Errorf("%w: %s", ErrInvalidSourceType, req.Source.SourceType)
+		}
+		return nil
+	}
+
+	// Legacy validation for artifact-based deployment
 	if req.Artifact == "" {
 		return ErrInvalidArtifact
 	}
@@ -237,14 +262,19 @@ func (m *manager) runDeployment(ctx context.Context, dc *deploymentContext, req 
 	var containerID string
 	var err error
 
-	// Deploy based on build type
-	switch req.BuildType {
-	case models.BuildTypeOCI:
-		containerID, err = m.deployOCI(ctx, dc, req)
-	case models.BuildTypePureNix:
-		containerID, err = m.deployPureNix(ctx, dc, req)
-	default:
-		err = ErrInvalidBuildType
+	// Check if this is a source-based deployment
+	if req.Source != nil {
+		containerID, err = m.deployFromSource(ctx, dc, req)
+	} else {
+		// Legacy artifact-based deployment
+		switch req.BuildType {
+		case models.BuildTypeOCI:
+			containerID, err = m.deployOCI(ctx, dc, req)
+		case models.BuildTypePureNix:
+			containerID, err = m.deployPureNix(ctx, dc, req)
+		default:
+			err = ErrInvalidBuildType
+		}
 	}
 
 	if err != nil {
@@ -286,6 +316,228 @@ func (m *manager) runDeployment(ctx context.Context, dc *deploymentContext, req 
 
 	// Monitor container for unexpected exits
 	m.monitorContainer(ctx, dc)
+}
+
+// deployFromSource handles deployment based on source type.
+func (m *manager) deployFromSource(ctx context.Context, dc *deploymentContext, req *models.DeployRequest) (string, error) {
+	source := req.Source
+	source.ApplyDefaults()
+
+	switch source.SourceType {
+	case models.SourceTypeGit:
+		return m.deployFromGitSource(ctx, dc, req)
+	case models.SourceTypeFlake:
+		return m.deployFromFlakeSource(ctx, dc, req)
+	case models.SourceTypeImage:
+		return m.deployFromImageSource(ctx, dc, req)
+	default:
+		return "", fmt.Errorf("%w: %s", ErrInvalidSourceType, source.SourceType)
+	}
+}
+
+// deployFromGitSource handles deployment from a git repository.
+func (m *manager) deployFromGitSource(ctx context.Context, dc *deploymentContext, req *models.DeployRequest) (string, error) {
+	source := req.Source
+
+	// Build from git source
+	buildResult, err := m.nixFetcher.BuildFromGit(ctx, source.GitRepo, source.GitRef, source.FlakeOutput)
+	if err != nil {
+		return "", fmt.Errorf("failed to build from git: %w", err)
+	}
+
+	// Record build info
+	dc.mu.Lock()
+	dc.state.BuildInfo = &models.BuildInfo{
+		CommitSHA:     buildResult.CommitSHA,
+		FlakeLockInfo: buildResult.FlakeLockInfo,
+		StorePath:     buildResult.StorePath,
+	}
+	dc.state.Artifact = buildResult.StorePath
+	dc.mu.Unlock()
+
+	// Create and start container with the built artifact
+	return m.deployNixArtifact(ctx, dc, req, buildResult.StorePath)
+}
+
+// deployFromFlakeSource handles deployment from a flake URI.
+func (m *manager) deployFromFlakeSource(ctx context.Context, dc *deploymentContext, req *models.DeployRequest) (string, error) {
+	source := req.Source
+
+	// Build from flake URI
+	buildResult, err := m.nixFetcher.BuildFromFlake(ctx, source.FlakeURI)
+	if err != nil {
+		return "", fmt.Errorf("failed to build from flake: %w", err)
+	}
+
+	// Record build info
+	dc.mu.Lock()
+	dc.state.BuildInfo = &models.BuildInfo{
+		FlakeLockInfo: buildResult.FlakeLockInfo,
+		StorePath:     buildResult.StorePath,
+	}
+	dc.state.Artifact = buildResult.StorePath
+	dc.mu.Unlock()
+
+	// Create and start container with the built artifact
+	return m.deployNixArtifact(ctx, dc, req, buildResult.StorePath)
+}
+
+// deployFromImageSource handles deployment from an OCI image.
+func (m *manager) deployFromImageSource(ctx context.Context, dc *deploymentContext, req *models.DeployRequest) (string, error) {
+	source := req.Source
+
+	// Pull the image
+	if err := m.podmanClient.PullImage(ctx, source.Image); err != nil {
+		return "", fmt.Errorf("failed to pull image: %w", err)
+	}
+
+	// Record build info (no build, just image pull)
+	dc.mu.Lock()
+	dc.state.BuildInfo = &models.BuildInfo{
+		ImageDigest: source.Image, // TODO: Get actual digest from pull
+	}
+	dc.state.Artifact = source.Image
+	dc.mu.Unlock()
+
+	// Create container spec with merged env vars
+	spec := m.createContainerSpecWithEnvMerge(req, source.Image)
+
+	// Create container
+	containerID, err := m.podmanClient.CreateContainer(ctx, spec)
+	if err != nil {
+		return "", fmt.Errorf("failed to create container: %w", err)
+	}
+
+	// Start container
+	if err := m.podmanClient.StartContainer(ctx, containerID); err != nil {
+		// Clean up container on failure
+		_ = m.podmanClient.RemoveContainer(ctx, containerID, true)
+		return "", fmt.Errorf("failed to start container: %w", err)
+	}
+
+	return containerID, nil
+}
+
+// deployNixArtifact deploys a Nix store path artifact.
+func (m *manager) deployNixArtifact(ctx context.Context, dc *deploymentContext, req *models.DeployRequest, storePath string) (string, error) {
+	// Create container spec with Nix store mount and merged env vars
+	spec := m.createNixContainerSpecWithEnvMerge(req, storePath)
+
+	// Create container
+	containerID, err := m.podmanClient.CreateContainer(ctx, spec)
+	if err != nil {
+		return "", fmt.Errorf("failed to create container: %w", err)
+	}
+
+	// Start container
+	if err := m.podmanClient.StartContainer(ctx, containerID); err != nil {
+		// Clean up container on failure
+		_ = m.podmanClient.RemoveContainer(ctx, containerID, true)
+		return "", fmt.Errorf("failed to start container: %w", err)
+	}
+
+	return containerID, nil
+}
+
+// createContainerSpecWithEnvMerge creates a container spec with merged environment variables.
+// App-level env vars are merged with service-level env vars, with service-level taking precedence.
+func (m *manager) createContainerSpecWithEnvMerge(req *models.DeployRequest, image string) *podman.ContainerSpec {
+	// Merge env vars: app-level -> service-level -> secrets
+	env := make(map[string]string)
+
+	// First, add app-level env vars
+	for k, v := range req.AppEnvVars {
+		env[k] = v
+	}
+
+	// Then, add service-level env vars (overrides app-level)
+	for k, v := range req.Config.EnvVars {
+		env[k] = v
+	}
+
+	// Finally, add secrets (highest priority)
+	for k, v := range req.Secrets {
+		env[k] = v
+	}
+
+	// Get resource limits
+	limits := req.Config.ResourceTier.ToLimits()
+
+	sourceType := ""
+	if req.Source != nil {
+		sourceType = string(req.Source.SourceType)
+	}
+
+	return &podman.ContainerSpec{
+		Name:         podman.ContainerNameFromDeploymentID(req.DeploymentID),
+		Image:        image,
+		Env:          env,
+		PortMappings: req.Config.Ports,
+		Resources:    limits,
+		Labels: map[string]string{
+			"narvana.deployment_id": req.DeploymentID,
+			"narvana.source_type":   sourceType,
+			"narvana.managed":       "true",
+		},
+	}
+}
+
+// createNixContainerSpecWithEnvMerge creates a container spec for Nix deployment with merged env vars.
+func (m *manager) createNixContainerSpecWithEnvMerge(req *models.DeployRequest, storePath string) *podman.ContainerSpec {
+	// Merge env vars: app-level -> service-level -> secrets
+	env := make(map[string]string)
+
+	// First, add app-level env vars
+	for k, v := range req.AppEnvVars {
+		env[k] = v
+	}
+
+	// Then, add service-level env vars (overrides app-level)
+	for k, v := range req.Config.EnvVars {
+		env[k] = v
+	}
+
+	// Finally, add secrets (highest priority)
+	for k, v := range req.Secrets {
+		env[k] = v
+	}
+
+	// Get resource limits
+	limits := req.Config.ResourceTier.ToLimits()
+
+	// The store path is the entry point
+	entryPoint := storePath
+	if entryPoint[0] != '/' {
+		entryPoint = "/nix/store/" + entryPoint
+	}
+
+	sourceType := ""
+	if req.Source != nil {
+		sourceType = string(req.Source.SourceType)
+	}
+
+	return &podman.ContainerSpec{
+		Name:    podman.ContainerNameFromDeploymentID(req.DeploymentID),
+		Image:   "scratch", // Minimal base for Nix
+		Command: []string{entryPoint},
+		Env:     env,
+		Mounts: []podman.Mount{
+			{
+				Source:      "/nix/store",
+				Destination: "/nix/store",
+				Type:        "bind",
+				ReadOnly:    true,
+			},
+		},
+		PortMappings: req.Config.Ports,
+		Resources:    limits,
+		Labels: map[string]string{
+			"narvana.deployment_id": req.DeploymentID,
+			"narvana.source_type":   sourceType,
+			"narvana.store_path":    storePath,
+			"narvana.managed":       "true",
+		},
+	}
 }
 
 
@@ -471,6 +723,7 @@ func (m *manager) transitionState(dc *deploymentContext, newStatus models.Status
 func (m *manager) failDeployment(dc *deploymentContext, message string) {
 	dc.mu.Lock()
 	dc.state.Status = models.StatusFailed
+	dc.state.ErrorMessage = message
 	dc.state.UpdatedAt = time.Now()
 	dc.mu.Unlock()
 
