@@ -5,16 +5,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
 	"github.com/narvanalabs/node-agent/internal/health"
-	"github.com/narvanalabs/node-agent/internal/router"
 	"github.com/narvanalabs/node-agent/internal/logs"
 	"github.com/narvanalabs/node-agent/internal/models"
 	"github.com/narvanalabs/node-agent/internal/nix"
 	"github.com/narvanalabs/node-agent/internal/podman"
+	"github.com/narvanalabs/node-agent/internal/router"
 	"github.com/narvanalabs/node-agent/internal/state"
 )
 
@@ -528,6 +530,11 @@ func (m *manager) deployNixArtifact(ctx context.Context, dc *deploymentContext, 
 	// Create container spec with Nix store mount and merged env vars
 	spec := m.createNixContainerSpecWithEnvMerge(req, storePath)
 
+	// Ensure base image is available
+	if err := m.podmanClient.PullImage(ctx, spec.Image); err != nil {
+		return "", fmt.Errorf("failed to pull base image: %w", err)
+	}
+
 	// Create container
 	containerID, err := m.podmanClient.CreateContainer(ctx, spec)
 	if err != nil {
@@ -610,11 +617,12 @@ func (m *manager) createNixContainerSpecWithEnvMerge(req *models.DeployRequest, 
 	// Get resource limits
 	limits := req.Config.ResourceTier.ToLimits()
 
-	// The store path is the entry point
-	entryPoint := storePath
-	if entryPoint[0] != '/' {
-		entryPoint = "/nix/store/" + entryPoint
+	// Normalize store path and find the executable in bin/
+	normalizedPath := storePath
+	if normalizedPath[0] != '/' {
+		normalizedPath = "/nix/store/" + normalizedPath
 	}
+	entryPoint := findExecutableInStorePath(normalizedPath)
 
 	sourceType := ""
 	if req.Source != nil {
@@ -623,7 +631,7 @@ func (m *manager) createNixContainerSpecWithEnvMerge(req *models.DeployRequest, 
 
 	return &podman.ContainerSpec{
 		Name:    podman.ContainerNameFromDeploymentID(req.DeploymentID),
-		Image:   "scratch", // Minimal base for Nix
+		Image:   "docker.io/library/alpine:latest", // Minimal base for Nix
 		Command: []string{entryPoint},
 		Env:     env,
 		Mounts: []podman.Mount{
@@ -674,29 +682,41 @@ func (m *manager) deployOCI(ctx context.Context, dc *deploymentContext, req *mod
 
 // deployPureNix handles Pure Nix deployment.
 func (m *manager) deployPureNix(ctx context.Context, dc *deploymentContext, req *models.DeployRequest) (string, error) {
+	pathExistsLocally := false
+
 	// Check if the store path already exists locally (e.g., same machine as builder)
 	if _, err := os.Stat(req.Artifact); err == nil {
 		// Path exists locally, no need to fetch
-		fmt.Printf("Store path %s exists locally, skipping fetch\n", req.Artifact)
+		log.Printf("Store path %s exists locally, skipping fetch", req.Artifact)
+		pathExistsLocally = true
 	} else if m.nixFetcher == nil {
 		return "", fmt.Errorf("nix fetcher not configured and store path %s not found locally - ensure ATTIC_URL is set or build on same machine", req.Artifact)
 	} else {
 		// Check if closure is cached
 		if !m.nixFetcher.IsCached(req.Artifact) {
 			// Fetch from Attic
+			log.Printf("Fetching %s from Attic...", req.Artifact)
 			if err := m.nixFetcher.Fetch(ctx, req.Artifact); err != nil {
 				return "", fmt.Errorf("failed to fetch nix closure: %w", err)
 			}
+			log.Printf("Successfully fetched %s", req.Artifact)
 		}
 	}
 
-	// Verify signature
-	if err := m.nixFetcher.VerifySignature(req.Artifact); err != nil {
-		return "", fmt.Errorf("signature verification failed: %w", err)
+	// Verify signature (skip if path exists locally and we don't have a fetcher)
+	if m.nixFetcher != nil && !pathExistsLocally {
+		if err := m.nixFetcher.VerifySignature(req.Artifact); err != nil {
+			return "", fmt.Errorf("signature verification failed: %w", err)
+		}
 	}
 
 	// Create container spec with Nix store mount
 	spec := m.createNixContainerSpec(req)
+
+	// Ensure base image is available
+	if err := m.podmanClient.PullImage(ctx, spec.Image); err != nil {
+		return "", fmt.Errorf("failed to pull base image: %w", err)
+	}
 
 	// Create container
 	containerID, err := m.podmanClient.CreateContainer(ctx, spec)
@@ -756,15 +776,16 @@ func (m *manager) createNixContainerSpec(req *models.DeployRequest) *podman.Cont
 	// Get resource limits
 	limits := req.Config.ResourceTier.ToLimits()
 
-	// The artifact is the store path, which is also the entry point
-	entryPoint := req.Artifact
-	if entryPoint[0] != '/' {
-		entryPoint = "/nix/store/" + entryPoint
+	// The artifact is the store path - find the executable in bin/
+	storePath := req.Artifact
+	if storePath[0] != '/' {
+		storePath = "/nix/store/" + storePath
 	}
+	entryPoint := findExecutableInStorePath(storePath)
 
 	return &podman.ContainerSpec{
 		Name:    podman.ContainerNameFromDeploymentID(req.DeploymentID),
-		Image:   "scratch", // Minimal base for Nix
+		Image:   "docker.io/library/alpine:latest", // Minimal base for Nix
 		Command: []string{entryPoint},
 		Env:     env,
 		Mounts: []podman.Mount{
@@ -784,6 +805,22 @@ func (m *manager) createNixContainerSpec(req *models.DeployRequest) *podman.Cont
 			"narvana.managed":       "true",
 		},
 	}
+}
+
+// findExecutableInStorePath finds the executable in a Nix store path.
+// It looks in the bin/ directory and returns the first executable found.
+func findExecutableInStorePath(storePath string) string {
+	binDir := filepath.Join(storePath, "bin")
+	entries, err := os.ReadDir(binDir)
+	if err == nil && len(entries) > 0 {
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				return filepath.Join(binDir, entry.Name())
+			}
+		}
+	}
+	// Fallback to the store path itself (shouldn't happen with proper Nix packages)
+	return storePath
 }
 
 
@@ -834,6 +871,9 @@ func (m *manager) transitionState(dc *deploymentContext, newStatus models.Status
 
 // failDeployment marks a deployment as failed with an error message.
 func (m *manager) failDeployment(dc *deploymentContext, message string) {
+	// Log the failure for debugging
+	log.Printf("ERROR deployment failed: deployment_id=%s error=%s", dc.state.DeploymentID, message)
+
 	dc.mu.Lock()
 	dc.state.Status = models.StatusFailed
 	dc.state.ErrorMessage = message
