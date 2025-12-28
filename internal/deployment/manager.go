@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
 	"github.com/narvanalabs/node-agent/internal/health"
+	"github.com/narvanalabs/node-agent/internal/router"
 	"github.com/narvanalabs/node-agent/internal/logs"
 	"github.com/narvanalabs/node-agent/internal/models"
 	"github.com/narvanalabs/node-agent/internal/nix"
@@ -79,6 +81,7 @@ type manager struct {
 	healthChecker health.Checker
 	nixFetcher    nix.Fetcher
 	logStreamer   logs.Streamer
+	router        *router.CaddyRouter
 
 	// deployments tracks active deployments by ID
 	deployments map[string]*deploymentContext
@@ -98,6 +101,7 @@ type manager struct {
 // deploymentContext holds runtime context for a deployment.
 type deploymentContext struct {
 	state      *models.DeploymentState
+	request    *models.DeployRequest // Original deploy request
 	cancelFunc context.CancelFunc
 	mu         sync.RWMutex
 }
@@ -110,6 +114,7 @@ func NewManager(
 	healthChecker health.Checker,
 	nixFetcher nix.Fetcher,
 	logStreamer logs.Streamer,
+	caddyRouter *router.CaddyRouter,
 ) Manager {
 	maxSlots := int32(config.MaxConcurrentDeployments)
 	if maxSlots <= 0 {
@@ -121,6 +126,7 @@ func NewManager(
 		stateStore:        stateStore,
 		healthChecker:     healthChecker,
 		nixFetcher:        nixFetcher,
+		router:            caddyRouter,
 		logStreamer:       logStreamer,
 		deployments:       make(map[string]*deploymentContext),
 		maxSlots:          maxSlots,
@@ -269,6 +275,7 @@ func (m *manager) Deploy(ctx context.Context, req *models.DeployRequest) error {
 	deployCtx, cancel := context.WithCancel(context.Background())
 	dc := &deploymentContext{
 		state:      deployState,
+		request:    req,
 		cancelFunc: cancel,
 	}
 
@@ -380,6 +387,22 @@ func (m *manager) runDeployment(ctx context.Context, dc *deploymentContext, req 
 	if err := m.transitionState(dc, models.StatusRunning); err != nil {
 		m.failDeployment(dc, fmt.Sprintf("failed to transition to running: %v", err))
 		return
+	}
+
+	// Register route with Caddy (if router is configured and ports are defined)
+	if m.router != nil && len(req.Config.Ports) > 0 {
+		// Use the first port for routing
+		port := req.Config.Ports[0].ContainerPort
+		appName := req.AppName
+		if appName == "" {
+			appName = req.AppID // Fallback to ID if name not set
+		}
+		if err := m.router.RegisterRoute(ctx, req.DeploymentID, appName, req.ServiceName, port); err != nil {
+			fmt.Printf("warning: failed to register route for %s: %v\n", req.DeploymentID, err)
+		} else {
+			url := m.router.GetURL(req.DeploymentID)
+			fmt.Printf("Deployment %s accessible at: %s\n", req.DeploymentID, url)
+		}
 	}
 
 	// Start log capture
@@ -651,11 +674,19 @@ func (m *manager) deployOCI(ctx context.Context, dc *deploymentContext, req *mod
 
 // deployPureNix handles Pure Nix deployment.
 func (m *manager) deployPureNix(ctx context.Context, dc *deploymentContext, req *models.DeployRequest) (string, error) {
-	// Check if closure is cached
-	if !m.nixFetcher.IsCached(req.Artifact) {
-		// Fetch from Attic
-		if err := m.nixFetcher.Fetch(ctx, req.Artifact); err != nil {
-			return "", fmt.Errorf("failed to fetch nix closure: %w", err)
+	// Check if the store path already exists locally (e.g., same machine as builder)
+	if _, err := os.Stat(req.Artifact); err == nil {
+		// Path exists locally, no need to fetch
+		fmt.Printf("Store path %s exists locally, skipping fetch\n", req.Artifact)
+	} else if m.nixFetcher == nil {
+		return "", fmt.Errorf("nix fetcher not configured and store path %s not found locally - ensure ATTIC_URL is set or build on same machine", req.Artifact)
+	} else {
+		// Check if closure is cached
+		if !m.nixFetcher.IsCached(req.Artifact) {
+			// Fetch from Attic
+			if err := m.nixFetcher.Fetch(ctx, req.Artifact); err != nil {
+				return "", fmt.Errorf("failed to fetch nix closure: %w", err)
+			}
 		}
 	}
 
