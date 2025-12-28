@@ -36,6 +36,7 @@ dev:
 	AGENT_PODMAN_SOCKET="$${AGENT_PODMAN_SOCKET:-/run/user/$$(id -u)/podman/podman.sock}" \
 	AGENT_GRPC_PORT="$${AGENT_GRPC_PORT:-50051}" \
 	AGENT_STATE_DIR="$${AGENT_STATE_DIR:-./.agent-state}" \
+	AGENT_ATTIC_URL="$${AGENT_ATTIC_URL:-http://localhost:5000/narvana}" \
 	go run ./cmd/agent
 
 dev-stop:
