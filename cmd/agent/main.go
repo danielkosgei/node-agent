@@ -164,6 +164,7 @@ func initializeComponents(cfg *config.Config, logger *slog.Logger) (*agentCompon
 	if cfg.AtticURL != "" {
 		nixFetcher, err = nix.NewAtticFetcher(nix.AtticConfig{
 			AtticURL:     cfg.AtticURL,
+			AtticToken:   cfg.AtticToken,
 			NixStorePath: "/nix/store",
 		})
 		if err != nil {
