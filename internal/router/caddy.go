@@ -80,8 +80,20 @@ func (r *CaddyRouter) RegisterRoute(ctx context.Context, deploymentID, appName, 
 		TargetPort:   port,
 	}
 
-	// Create Caddy route config
-	caddyRoute := map[string]interface{}{
+	// Add route via Caddy admin API
+	// First, try to find the server listening on port 8088
+	serverName, err := r.findServerForPort(ctx, 8088)
+	if err != nil {
+		// Fallback to srv0 (common default)
+		serverName = "srv0"
+		r.logger.Debug("could not find server for port 8088, using default",
+			"error", err,
+			"fallback", serverName,
+		)
+	}
+
+	// Create route config with match and handle
+	routeConfig := map[string]interface{}{
 		"match": []map[string]interface{}{
 			{"host": []string{host}},
 		},
@@ -95,17 +107,45 @@ func (r *CaddyRouter) RegisterRoute(ctx context.Context, deploymentID, appName, 
 		},
 	}
 
-	// Add route via Caddy admin API
-	routeJSON, err := json.Marshal(caddyRoute)
+	// Get existing routes first, so we can insert the new route at the beginning
+	// This ensures specific routes are matched before the wildcard catch-all
+	getURL := fmt.Sprintf("%s/config/apps/http/servers/%s/routes", r.adminURL, serverName)
+	getReq, err := http.NewRequestWithContext(ctx, "GET", getURL, nil)
 	if err != nil {
-		return fmt.Errorf("marshaling route: %w", err)
+		return fmt.Errorf("creating GET request: %w", err)
 	}
 
-	// POST to add route
-	url := fmt.Sprintf("%s/config/apps/http/servers/srv0/routes", r.adminURL)
-	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(routeJSON))
+	getResp, err := r.client.Do(getReq)
+	var existingRoutes []interface{}
+	if err == nil && getResp.StatusCode == http.StatusOK {
+		defer getResp.Body.Close()
+		if err := json.NewDecoder(getResp.Body).Decode(&existingRoutes); err != nil {
+			r.logger.Debug("could not decode existing routes, will append", "error", err)
+			existingRoutes = nil
+		}
+	} else if getResp != nil {
+		getResp.Body.Close()
+	}
+
+	// Insert new route at the beginning of the routes array
+	// This ensures it's matched before the wildcard catch-all
+	var allRoutes []interface{}
+	if existingRoutes != nil {
+		allRoutes = append([]interface{}{routeConfig}, existingRoutes...)
+	} else {
+		allRoutes = []interface{}{routeConfig}
+	}
+
+	routesJSON, err := json.Marshal(allRoutes)
 	if err != nil {
-		return fmt.Errorf("creating request: %w", err)
+		return fmt.Errorf("marshaling routes: %w", err)
+	}
+
+	// PUT to replace all routes with the new route at the beginning
+	putURL := fmt.Sprintf("%s/config/apps/http/servers/%s/routes", r.adminURL, serverName)
+	req, err := http.NewRequestWithContext(ctx, "PUT", putURL, bytes.NewReader(routesJSON))
+	if err != nil {
+		return fmt.Errorf("creating PUT request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
@@ -181,7 +221,53 @@ func (r *CaddyRouter) GetURL(deploymentID string) string {
 	if !exists {
 		return ""
 	}
-	return fmt.Sprintf("http://%s", route.Host)
+	return fmt.Sprintf("http://%s:8088", route.Host)
+}
+
+// findServerForPort finds the server name that listens on the given port.
+func (r *CaddyRouter) findServerForPort(ctx context.Context, port int) (string, error) {
+	// Get all HTTP servers
+	url := fmt.Sprintf("%s/config/apps/http/servers", r.adminURL)
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return "", fmt.Errorf("creating request: %w", err)
+	}
+
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("querying servers: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("unexpected status: %d", resp.StatusCode)
+	}
+
+	var servers map[string]interface{}
+	if err := json.NewDecoder(resp.Body).Decode(&servers); err != nil {
+		return "", fmt.Errorf("decoding response: %w", err)
+	}
+
+	// Find server listening on the specified port
+	for name, serverData := range servers {
+		server, ok := serverData.(map[string]interface{})
+		if !ok {
+			continue
+		}
+
+		// Check listen addresses
+		if listen, ok := server["listen"].([]interface{}); ok {
+			for _, addr := range listen {
+				addrStr := fmt.Sprintf("%v", addr)
+				// Check if it matches :port or 0.0.0.0:port or localhost:port
+				if strings.Contains(addrStr, fmt.Sprintf(":%d", port)) {
+					return name, nil
+				}
+			}
+		}
+	}
+
+	return "", fmt.Errorf("no server found listening on port %d", port)
 }
 
 // sanitizeName converts a name to a valid hostname component.

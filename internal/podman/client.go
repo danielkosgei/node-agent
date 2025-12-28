@@ -8,6 +8,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/narvanalabs/node-agent/internal/models"
@@ -35,13 +37,14 @@ type ContainerSpec struct {
 
 // ContainerInfo represents information about a container.
 type ContainerInfo struct {
-	ID      string        `json:"Id"`
-	Name    string        `json:"Name"`
-	Image   string        `json:"Image"`
-	State   string        `json:"State"`
-	Status  string        `json:"Status"`
-	Created time.Time     `json:"Created"`
-	Labels  map[string]string `json:"Labels"`
+	ID           string                `json:"Id"`
+	Name         string                `json:"Name"`
+	Image        string                `json:"Image"`
+	State        string                `json:"State"`
+	Status       string                `json:"Status"`
+	Created      time.Time             `json:"Created"`
+	Labels       map[string]string     `json:"Labels"`
+	PortMappings []models.PortMapping  `json:"port_mappings,omitempty"`
 }
 
 // LogOptions defines options for retrieving container logs.
@@ -222,7 +225,7 @@ func (c *HTTPClient) CreateContainer(ctx context.Context, spec *ContainerSpec) (
 		createReq.Mounts = append(createReq.Mounts, pm)
 	}
 
-	// Convert port mappings
+	// Convert port mappings - use host port 0 to let Podman assign a random available port
 	for _, p := range spec.PortMappings {
 		protocol := p.Protocol
 		if protocol == "" {
@@ -230,6 +233,7 @@ func (c *HTTPClient) CreateContainer(ctx context.Context, spec *ContainerSpec) (
 		}
 		createReq.PortMappings = append(createReq.PortMappings, podmanPortMapping{
 			ContainerPort: uint16(p.ContainerPort),
+			HostPort:      0, // Let Podman assign a random available port
 			Protocol:      protocol,
 		})
 	}
@@ -408,20 +412,49 @@ func (c *HTTPClient) InspectContainer(ctx context.Context, containerID string) (
 		Config struct {
 			Labels map[string]string `json:"Labels"`
 		} `json:"Config"`
+		NetworkSettings struct {
+			Ports map[string][]struct {
+				HostIP   string `json:"HostIp"`
+				HostPort string `json:"HostPort"`
+			} `json:"Ports"`
+		} `json:"NetworkSettings"`
 	}
 
 	if err := json.NewDecoder(resp.Body).Decode(&inspectResp); err != nil {
 		return nil, fmt.Errorf("decoding inspect response: %w", err)
 	}
 
+	// Parse port mappings from NetworkSettings
+	portMappings := []models.PortMapping{}
+	for containerPort, bindings := range inspectResp.NetworkSettings.Ports {
+		if len(bindings) > 0 {
+			// Parse container port (format: "8080/tcp")
+			parts := strings.Split(containerPort, "/")
+			if len(parts) == 2 {
+				containerPortNum, err := strconv.Atoi(parts[0])
+				if err == nil {
+					hostPort, err := strconv.Atoi(bindings[0].HostPort)
+					if err == nil {
+						portMappings = append(portMappings, models.PortMapping{
+							ContainerPort: containerPortNum,
+							HostPort:       hostPort,
+							Protocol:       parts[1],
+						})
+					}
+				}
+			}
+		}
+	}
+
 	return &ContainerInfo{
-		ID:      inspectResp.ID,
-		Name:    inspectResp.Name,
-		Image:   inspectResp.Image,
-		State:   inspectResp.State.Status,
-		Status:  inspectResp.State.Status,
-		Created: inspectResp.Created,
-		Labels:  inspectResp.Config.Labels,
+		ID:           inspectResp.ID,
+		Name:         inspectResp.Name,
+		Image:        inspectResp.Image,
+		State:        inspectResp.State.Status,
+		Status:       inspectResp.State.Status,
+		Created:      inspectResp.Created,
+		Labels:       inspectResp.Config.Labels,
+		PortMappings: portMappings,
 	}, nil
 }
 

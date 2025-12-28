@@ -393,17 +393,37 @@ func (m *manager) runDeployment(ctx context.Context, dc *deploymentContext, req 
 
 	// Register route with Caddy (if router is configured and ports are defined)
 	if m.router != nil && len(req.Config.Ports) > 0 {
-		// Use the first port for routing
-		port := req.Config.Ports[0].ContainerPort
-		appName := req.AppName
-		if appName == "" {
-			appName = req.AppID // Fallback to ID if name not set
-		}
-		if err := m.router.RegisterRoute(ctx, req.DeploymentID, appName, req.ServiceName, port); err != nil {
-			fmt.Printf("warning: failed to register route for %s: %v\n", req.DeploymentID, err)
+		// Get the actual host port from the container
+		containerInfo, err := m.podmanClient.InspectContainer(ctx, containerID)
+		if err != nil {
+			log.Printf("warning: failed to inspect container for port mapping (deployment_id=%s): %v", req.DeploymentID, err)
 		} else {
-			url := m.router.GetURL(req.DeploymentID)
-			fmt.Printf("Deployment %s accessible at: %s\n", req.DeploymentID, url)
+			// Find the host port for the configured container port
+			containerPort := req.Config.Ports[0].ContainerPort
+			var hostPort int
+			found := false
+			for _, pm := range containerInfo.PortMappings {
+				if pm.ContainerPort == containerPort {
+					hostPort = pm.HostPort
+					found = true
+					break
+				}
+			}
+
+			if found && hostPort > 0 {
+				appName := req.AppName
+				if appName == "" {
+					appName = req.AppID // Fallback to ID if name not set
+				}
+				if err := m.router.RegisterRoute(ctx, req.DeploymentID, appName, req.ServiceName, hostPort); err != nil {
+					log.Printf("warning: failed to register route (deployment_id=%s): %v", req.DeploymentID, err)
+				} else {
+					url := m.router.GetURL(req.DeploymentID)
+					log.Printf("route registered successfully (deployment_id=%s, url=%s, host_port=%d)", req.DeploymentID, url, hostPort)
+				}
+			} else {
+				log.Printf("warning: host port not found for container port (deployment_id=%s, container_port=%d)", req.DeploymentID, containerPort)
+			}
 		}
 	}
 
@@ -642,7 +662,7 @@ func (m *manager) createNixContainerSpecWithEnvMerge(req *models.DeployRequest, 
 				ReadOnly:    true,
 			},
 		},
-		PortMappings: req.Config.Ports,
+		PortMappings: req.Config.Ports, // Only expose ports if explicitly configured
 		Resources:    limits,
 		Labels: map[string]string{
 			"narvana.deployment_id": req.DeploymentID,
@@ -796,7 +816,7 @@ func (m *manager) createNixContainerSpec(req *models.DeployRequest) *podman.Cont
 				ReadOnly:    true,
 			},
 		},
-		PortMappings: req.Config.Ports,
+		PortMappings: req.Config.Ports, // Only expose ports if explicitly configured
 		Resources:    limits,
 		Labels: map[string]string{
 			"narvana.deployment_id": req.DeploymentID,

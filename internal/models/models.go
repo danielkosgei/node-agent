@@ -158,6 +158,7 @@ const (
 // PortMapping defines a port mapping between container and host.
 type PortMapping struct {
 	ContainerPort int    `json:"container_port"`
+	HostPort      int    `json:"host_port,omitempty"`
 	Protocol      string `json:"protocol,omitempty"` // tcp or udp, defaults to tcp
 }
 
