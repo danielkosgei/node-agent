@@ -161,6 +161,8 @@ func (h *DeploymentCommandHandler) HandleStreamLogs(ctx context.Context, req *pb
 func (h *DeploymentCommandHandler) convertDeployRequest(req *pb.CPDeployRequest) *models.DeployRequest {
 	deployReq := &models.DeployRequest{
 		DeploymentID: req.DeploymentId,
+		AppID:        req.AppId,
+		ServiceName:  req.ServiceName,
 		Artifact:     req.Artifact,
 		BuildType:    convertBuildType(req.BuildType),
 		Config:       convertDeploymentConfig(req.Config),
