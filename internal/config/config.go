@@ -16,6 +16,7 @@ type Config struct {
 	GRPCPort                 int           `json:"grpc_port"`
 	ControlPlaneAddr         string        `json:"control_plane_addr"`
 	AtticURL                 string        `json:"attic_url"`
+	AtticToken               string        `json:"attic_token"`
 	OCIRegistryURL           string        `json:"oci_registry_url"`
 	PodmanSocket             string        `json:"podman_socket"`
 	StateDir                 string        `json:"state_dir"`
@@ -97,6 +98,7 @@ func (l *ConfigLoader) loadFromFile(path string, cfg *Config) error {
 		GRPCPort                 int    `json:"grpc_port"`
 		ControlPlaneAddr         string `json:"control_plane_addr"`
 		AtticURL                 string `json:"attic_url"`
+		AtticToken               string `json:"attic_token"`
 		OCIRegistryURL           string `json:"oci_registry_url"`
 		PodmanSocket             string `json:"podman_socket"`
 		StateDir                 string `json:"state_dir"`
@@ -126,6 +128,9 @@ func (l *ConfigLoader) loadFromFile(path string, cfg *Config) error {
 	}
 	if jc.AtticURL != "" {
 		cfg.AtticURL = jc.AtticURL
+	}
+	if jc.AtticToken != "" {
+		cfg.AtticToken = jc.AtticToken
 	}
 	if jc.OCIRegistryURL != "" {
 		cfg.OCIRegistryURL = jc.OCIRegistryURL
@@ -178,6 +183,9 @@ func (l *ConfigLoader) loadFromEnv(cfg *Config) {
 	}
 	if v := os.Getenv("AGENT_ATTIC_URL"); v != "" {
 		cfg.AtticURL = v
+	}
+	if v := os.Getenv("AGENT_ATTIC_TOKEN"); v != "" {
+		cfg.AtticToken = v
 	}
 	if v := os.Getenv("AGENT_OCI_REGISTRY_URL"); v != "" {
 		cfg.OCIRegistryURL = v
