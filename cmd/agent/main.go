@@ -22,6 +22,7 @@ import (
 	"github.com/narvanalabs/node-agent/internal/nix"
 	"github.com/narvanalabs/node-agent/internal/podman"
 	"github.com/narvanalabs/node-agent/internal/resources"
+	"github.com/narvanalabs/node-agent/internal/router"
 	"github.com/narvanalabs/node-agent/internal/shutdown"
 	"github.com/narvanalabs/node-agent/internal/state"
 )
@@ -178,6 +179,9 @@ func initializeComponents(cfg *config.Config, logger *slog.Logger) (*agentCompon
 	// Initialize resource collector
 	resourceColl := resources.NewSystemCollector("/")
 
+	// Initialize Caddy router for service routing
+	caddyRouter := router.NewCaddyRouter(router.DefaultConfig(), logger)
+
 	// Initialize deployment manager
 	deploymentMgr := deployment.NewManager(
 		deployment.ManagerConfig{
@@ -190,6 +194,7 @@ func initializeComponents(cfg *config.Config, logger *slog.Logger) (*agentCompon
 		healthChecker,
 		nixFetcher,
 		logStreamer,
+		caddyRouter,
 	)
 
 	// Get node address for registration

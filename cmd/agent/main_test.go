@@ -204,6 +204,7 @@ func setupTestServer(t *testing.T) *testServer {
 		healthChecker,
 		mockNix,
 		logStreamer,
+		nil, // No router in tests
 	)
 
 	// Create agent server
