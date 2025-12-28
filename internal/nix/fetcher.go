@@ -65,6 +65,9 @@ type AtticConfig struct {
 	// AtticURL is the base URL of the Attic binary cache.
 	AtticURL string
 
+	// AtticToken is the JWT token for authenticating with Attic.
+	AtticToken string
+
 	// TrustedPublicKeys is a list of trusted public keys for signature verification.
 	// Keys are in the format "name:base64-encoded-key".
 	TrustedPublicKeys []string
@@ -138,7 +141,7 @@ func parsePublicKey(keyStr string) (string, ed25519.PublicKey, error) {
 }
 
 // Fetch downloads a closure from Attic if not cached locally.
-// It uses the `nix copy` command to fetch the closure from the Attic cache.
+// It uses the `attic` CLI to pull the closure from the Attic cache.
 func (f *AtticFetcher) Fetch(ctx context.Context, storePath string) error {
 	if !isValidStorePath(storePath) {
 		return ErrInvalidStorePath
@@ -149,12 +152,31 @@ func (f *AtticFetcher) Fetch(ctx context.Context, storePath string) error {
 		return nil
 	}
 
-	// Use nix copy to fetch from Attic
-	// The --from flag specifies the source cache
-	cmd := exec.CommandContext(ctx, "nix", "copy", "--from", f.config.AtticURL, storePath)
-	cmd.Env = append(os.Environ(), "NIX_CONFIG=experimental-features = nix-command flakes")
+	// Extract cache name from URL (e.g., http://localhost:5000/narvana -> narvana)
+	cacheName := extractCacheName(f.config.AtticURL)
+	serverURL := extractServerURL(f.config.AtticURL)
 
-	output, err := cmd.CombinedOutput()
+	// First, configure attic with the server and token
+	if f.config.AtticToken != "" {
+		loginCmd := exec.CommandContext(ctx, "attic", "login", cacheName, serverURL, f.config.AtticToken)
+		loginCmd.Env = append(os.Environ(), "NIX_CONFIG=experimental-features = nix-command flakes")
+		if output, err := loginCmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("failed to login to attic: %w: %s", err, string(output))
+		}
+	}
+
+	// Use attic to pull/use the store path
+	// attic use <cache> adds the cache as a substituter with proper auth
+	useCmd := exec.CommandContext(ctx, "attic", "use", cacheName)
+	useCmd.Env = append(os.Environ(), "NIX_CONFIG=experimental-features = nix-command flakes")
+	if output, err := useCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("failed to configure attic substituter: %w: %s", err, string(output))
+	}
+
+	// Now use nix-store to realise the path - attic use has configured the substituter
+	realiseCmd := exec.CommandContext(ctx, "nix-store", "--realise", storePath)
+	realiseCmd.Env = append(os.Environ(), "NIX_CONFIG=experimental-features = nix-command flakes")
+	output, err := realiseCmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%w: %s: %s", ErrFetchFailed, err, string(output))
 	}
@@ -166,6 +188,31 @@ func (f *AtticFetcher) Fetch(ctx context.Context, storePath string) error {
 
 	return nil
 }
+
+// extractCacheName extracts the cache name from an Attic URL.
+// e.g., http://localhost:5000/narvana -> narvana
+func extractCacheName(urlStr string) string {
+	// Remove trailing slash
+	urlStr = strings.TrimSuffix(urlStr, "/")
+	// Get the last path component
+	if idx := strings.LastIndex(urlStr, "/"); idx != -1 {
+		return urlStr[idx+1:]
+	}
+	return urlStr
+}
+
+// extractServerURL extracts the server URL (without cache name) from an Attic URL.
+// e.g., http://localhost:5000/narvana -> http://localhost:5000
+func extractServerURL(urlStr string) string {
+	// Remove trailing slash
+	urlStr = strings.TrimSuffix(urlStr, "/")
+	// Remove the last path component (cache name)
+	if idx := strings.LastIndex(urlStr, "/"); idx != -1 {
+		return urlStr[:idx]
+	}
+	return urlStr
+}
+
 
 // IsCached checks if a store path exists locally in the Nix store.
 func (f *AtticFetcher) IsCached(storePath string) bool {
@@ -240,13 +287,15 @@ func (f *AtticFetcher) listCachedPathsFromStore() ([]string, error) {
 
 // VerifySignature verifies the cryptographic signature of a store path.
 // It fetches the narinfo from Attic and verifies the signature against trusted keys.
+// If no trusted public keys are configured, verification is skipped.
 func (f *AtticFetcher) VerifySignature(storePath string) error {
 	if !isValidStorePath(storePath) {
 		return ErrInvalidStorePath
 	}
 
+	// Skip verification if no trusted keys are configured
 	if len(f.publicKeys) == 0 {
-		return ErrSignatureMissing
+		return nil
 	}
 
 	// Get the hash part of the store path for narinfo lookup
@@ -297,7 +346,17 @@ func (f *AtticFetcher) VerifySignature(storePath string) error {
 func (f *AtticFetcher) fetchNarinfo(hash string) (string, error) {
 	url := fmt.Sprintf("%s/%s.narinfo", strings.TrimSuffix(f.config.AtticURL, "/"), hash)
 
-	resp, err := f.httpClient.Get(url)
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return "", err
+	}
+
+	// Add authorization header if token is configured
+	if f.config.AtticToken != "" {
+		req.Header.Set("Authorization", "Bearer "+f.config.AtticToken)
+	}
+
+	resp, err := f.httpClient.Do(req)
 	if err != nil {
 		return "", err
 	}
