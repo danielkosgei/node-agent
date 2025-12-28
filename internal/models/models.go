@@ -211,6 +211,9 @@ type DeploymentStatus struct {
 // DeployRequest represents a request to deploy an application.
 type DeployRequest struct {
 	DeploymentID string            `json:"deployment_id"`
+	AppID        string            `json:"app_id"`
+	AppName      string            `json:"app_name"`
+	ServiceName  string            `json:"service_name"`
 	Artifact     string            `json:"artifact"`
 	BuildType    BuildType         `json:"build_type"`
 	Config       RuntimeConfig     `json:"config"`
