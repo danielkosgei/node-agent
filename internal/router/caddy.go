@@ -117,11 +117,14 @@ func (r *CaddyRouter) RegisterRoute(ctx context.Context, deploymentID, appName, 
 
 	getResp, err := r.client.Do(getReq)
 	var existingRoutes []interface{}
+	routesExist := false
 	if err == nil && getResp.StatusCode == http.StatusOK {
 		defer getResp.Body.Close()
 		if err := json.NewDecoder(getResp.Body).Decode(&existingRoutes); err != nil {
 			r.logger.Debug("could not decode existing routes, will append", "error", err)
 			existingRoutes = nil
+		} else {
+			routesExist = true
 		}
 	} else if getResp != nil {
 		getResp.Body.Close()
@@ -141,11 +144,16 @@ func (r *CaddyRouter) RegisterRoute(ctx context.Context, deploymentID, appName, 
 		return fmt.Errorf("marshaling routes: %w", err)
 	}
 
-	// PUT to replace all routes with the new route at the beginning
+	// Use PATCH if routes exist, POST if they don't
+	// Caddy's API returns 409 Conflict if you PUT to an existing key
 	putURL := fmt.Sprintf("%s/config/apps/http/servers/%s/routes", r.adminURL, serverName)
-	req, err := http.NewRequestWithContext(ctx, "PUT", putURL, bytes.NewReader(routesJSON))
+	method := "POST"
+	if routesExist {
+		method = "PATCH"
+	}
+	req, err := http.NewRequestWithContext(ctx, method, putURL, bytes.NewReader(routesJSON))
 	if err != nil {
-		return fmt.Errorf("creating PUT request: %w", err)
+		return fmt.Errorf("creating %s request: %w", method, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
@@ -285,6 +293,229 @@ func sanitizeName(name string) string {
 		}
 	}
 	return result.String()
+}
+
+// RegisterCustomDomain adds a route for a custom domain (including wildcard domains).
+// For wildcard domains (*.example.com), Caddy will match all subdomains.
+func (r *CaddyRouter) RegisterCustomDomain(ctx context.Context, domain string, port int, isWildcard bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	// Find the server listening on port 8088
+	serverName, err := r.findServerForPort(ctx, 8088)
+	if err != nil {
+		serverName = "srv0"
+		r.logger.Debug("could not find server for port 8088, using default",
+			"error", err,
+			"fallback", serverName,
+		)
+	}
+
+	// Build the host matcher
+	// For wildcard domains, Caddy uses the format *.example.com
+	hostMatcher := domain
+
+	// Create route config with match and handle
+	routeConfig := map[string]interface{}{
+		"match": []map[string]interface{}{
+			{"host": []string{hostMatcher}},
+		},
+		"handle": []map[string]interface{}{
+			{
+				"handler": "reverse_proxy",
+				"upstreams": []map[string]interface{}{
+					{"dial": fmt.Sprintf("localhost:%d", port)},
+				},
+			},
+		},
+	}
+
+	// Get existing routes first
+	getURL := fmt.Sprintf("%s/config/apps/http/servers/%s/routes", r.adminURL, serverName)
+	getReq, err := http.NewRequestWithContext(ctx, "GET", getURL, nil)
+	if err != nil {
+		return fmt.Errorf("creating GET request: %w", err)
+	}
+
+	getResp, err := r.client.Do(getReq)
+	var existingRoutes []interface{}
+	routesExist := false
+	if err == nil && getResp.StatusCode == http.StatusOK {
+		defer getResp.Body.Close()
+		if err := json.NewDecoder(getResp.Body).Decode(&existingRoutes); err != nil {
+			r.logger.Debug("could not decode existing routes, will append", "error", err)
+			existingRoutes = nil
+		} else {
+			routesExist = true
+		}
+	} else if getResp != nil {
+		getResp.Body.Close()
+	}
+
+	// For wildcard domains, insert at the end (lower priority)
+	// For specific domains, insert at the beginning (higher priority)
+	var allRoutes []interface{}
+	if isWildcard {
+		// Wildcard routes go at the end
+		if existingRoutes != nil {
+			allRoutes = append(existingRoutes, routeConfig)
+		} else {
+			allRoutes = []interface{}{routeConfig}
+		}
+	} else {
+		// Specific domain routes go at the beginning
+		if existingRoutes != nil {
+			allRoutes = append([]interface{}{routeConfig}, existingRoutes...)
+		} else {
+			allRoutes = []interface{}{routeConfig}
+		}
+	}
+
+	routesJSON, err := json.Marshal(allRoutes)
+	if err != nil {
+		return fmt.Errorf("marshaling routes: %w", err)
+	}
+
+	// Use PATCH if routes exist, POST if they don't
+	putURL := fmt.Sprintf("%s/config/apps/http/servers/%s/routes", r.adminURL, serverName)
+	method := "POST"
+	if routesExist {
+		method = "PATCH"
+	}
+	req, err := http.NewRequestWithContext(ctx, method, putURL, bytes.NewReader(routesJSON))
+	if err != nil {
+		return fmt.Errorf("creating %s request: %w", method, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := r.client.Do(req)
+	if err != nil {
+		r.logger.Warn("failed to register custom domain with Caddy",
+			"domain", domain,
+			"port", port,
+			"is_wildcard", isWildcard,
+			"error", err,
+		)
+		return nil
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		body, _ := io.ReadAll(resp.Body)
+		r.logger.Warn("Caddy custom domain registration failed",
+			"status", resp.StatusCode,
+			"body", string(body),
+		)
+		return nil
+	}
+
+	r.logger.Info("registered custom domain",
+		"domain", domain,
+		"port", port,
+		"is_wildcard", isWildcard,
+	)
+
+	return nil
+}
+
+// UnregisterCustomDomain removes a custom domain route from Caddy.
+func (r *CaddyRouter) UnregisterCustomDomain(ctx context.Context, domain string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	// Find the server
+	serverName, err := r.findServerForPort(ctx, 8088)
+	if err != nil {
+		serverName = "srv0"
+	}
+
+	// Get existing routes
+	getURL := fmt.Sprintf("%s/config/apps/http/servers/%s/routes", r.adminURL, serverName)
+	getReq, err := http.NewRequestWithContext(ctx, "GET", getURL, nil)
+	if err != nil {
+		return fmt.Errorf("creating GET request: %w", err)
+	}
+
+	getResp, err := r.client.Do(getReq)
+	if err != nil {
+		r.logger.Warn("failed to get routes from Caddy", "error", err)
+		return nil
+	}
+	defer getResp.Body.Close()
+
+	if getResp.StatusCode != http.StatusOK {
+		return nil
+	}
+
+	var existingRoutes []interface{}
+	if err := json.NewDecoder(getResp.Body).Decode(&existingRoutes); err != nil {
+		return nil
+	}
+
+	// Filter out the route for this domain
+	var filteredRoutes []interface{}
+	for _, route := range existingRoutes {
+		routeMap, ok := route.(map[string]interface{})
+		if !ok {
+			filteredRoutes = append(filteredRoutes, route)
+			continue
+		}
+
+		// Check if this route matches the domain
+		matches, ok := routeMap["match"].([]interface{})
+		if !ok || len(matches) == 0 {
+			filteredRoutes = append(filteredRoutes, route)
+			continue
+		}
+
+		matchMap, ok := matches[0].(map[string]interface{})
+		if !ok {
+			filteredRoutes = append(filteredRoutes, route)
+			continue
+		}
+
+		hosts, ok := matchMap["host"].([]interface{})
+		if !ok || len(hosts) == 0 {
+			filteredRoutes = append(filteredRoutes, route)
+			continue
+		}
+
+		// Check if any host matches the domain we're removing
+		shouldRemove := false
+		for _, h := range hosts {
+			if fmt.Sprintf("%v", h) == domain {
+				shouldRemove = true
+				break
+			}
+		}
+
+		if !shouldRemove {
+			filteredRoutes = append(filteredRoutes, route)
+		}
+	}
+
+	// PUT the filtered routes back (use PATCH since routes already exist)
+	routesJSON, err := json.Marshal(filteredRoutes)
+	if err != nil {
+		return fmt.Errorf("marshaling routes: %w", err)
+	}
+
+	putURL := fmt.Sprintf("%s/config/apps/http/servers/%s/routes", r.adminURL, serverName)
+	req, err := http.NewRequestWithContext(ctx, "PATCH", putURL, bytes.NewReader(routesJSON))
+	if err != nil {
+		return fmt.Errorf("creating PATCH request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := r.client.Do(req)
+	if err != nil {
+		r.logger.Warn("failed to unregister custom domain from Caddy", "domain", domain, "error", err)
+		return nil
+	}
+	defer resp.Body.Close()
+
+	r.logger.Info("unregistered custom domain", "domain", domain)
+	return nil
 }
 
 
