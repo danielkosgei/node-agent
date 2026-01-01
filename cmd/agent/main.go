@@ -243,6 +243,10 @@ func initializeComponents(cfg *config.Config, logger *slog.Logger) (*agentCompon
 		return nil, fmt.Errorf("failed to create control plane client: %w", err)
 	}
 
+	// Create status reporter and wire it to the deployment manager
+	statusReporter := controlplane.NewStatusReporter(cpClient, logger)
+	deploymentMgr.SetStatusReporter(statusReporter)
+
 	return &agentComponents{
 		podmanClient:  podmanClient,
 		stateStore:    stateStore,
