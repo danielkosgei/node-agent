@@ -463,8 +463,13 @@ func (c *HTTPClient) ListContainers(ctx context.Context, filters map[string]stri
 	url := fmt.Sprintf("%s/containers/json?all=true", c.baseURL())
 
 	// Add filters as query parameters
+	// Podman expects filters in format: {"key": ["value1", "value2"]}
 	if len(filters) > 0 {
-		filterJSON, err := json.Marshal(filters)
+		podmanFilters := make(map[string][]string)
+		for k, v := range filters {
+			podmanFilters[k] = []string{v}
+		}
+		filterJSON, err := json.Marshal(podmanFilters)
 		if err != nil {
 			return nil, fmt.Errorf("marshaling filters: %w", err)
 		}
@@ -493,7 +498,7 @@ func (c *HTTPClient) ListContainers(ctx context.Context, filters map[string]stri
 		Image   string            `json:"Image"`
 		State   string            `json:"State"`
 		Status  string            `json:"Status"`
-		Created int64             `json:"Created"`
+		Created json.RawMessage   `json:"Created"` // Can be int64 or string
 		Labels  map[string]string `json:"Labels"`
 	}
 
@@ -502,19 +507,40 @@ func (c *HTTPClient) ListContainers(ctx context.Context, filters map[string]stri
 	}
 
 	containers := make([]*ContainerInfo, 0, len(listResp))
-	for _, c := range listResp {
+	for _, cont := range listResp {
 		name := ""
-		if len(c.Names) > 0 {
-			name = c.Names[0]
+		if len(cont.Names) > 0 {
+			name = cont.Names[0]
 		}
+
+		// Parse Created field - can be int64 (Unix timestamp) or string (ISO format)
+		var created time.Time
+		if len(cont.Created) > 0 {
+			// Try parsing as int64 first
+			var timestamp int64
+			if err := json.Unmarshal(cont.Created, &timestamp); err == nil {
+				created = time.Unix(timestamp, 0)
+			} else {
+				// Try parsing as string (ISO format)
+				var timeStr string
+				if err := json.Unmarshal(cont.Created, &timeStr); err == nil {
+					if t, err := time.Parse(time.RFC3339Nano, timeStr); err == nil {
+						created = t
+					} else if t, err := time.Parse(time.RFC3339, timeStr); err == nil {
+						created = t
+					}
+				}
+			}
+		}
+
 		containers = append(containers, &ContainerInfo{
-			ID:      c.ID,
+			ID:      cont.ID,
 			Name:    name,
-			Image:   c.Image,
-			State:   c.State,
-			Status:  c.Status,
-			Created: time.Unix(c.Created, 0),
-			Labels:  c.Labels,
+			Image:   cont.Image,
+			State:   cont.State,
+			Status:  cont.Status,
+			Created: created,
+			Labels:  cont.Labels,
 		})
 	}
 
