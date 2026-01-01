@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +20,20 @@ import (
 	"github.com/narvanalabs/node-agent/internal/router"
 	"github.com/narvanalabs/node-agent/internal/state"
 )
+
+// StatusReporter reports deployment status changes to the control plane.
+type StatusReporter interface {
+	// ReportStatus reports a deployment status change.
+	ReportStatus(ctx context.Context, deploymentID string, status models.Status, containerID string, errorMessage string) error
+}
+
+// NoOpStatusReporter is a no-op implementation of StatusReporter.
+type NoOpStatusReporter struct{}
+
+// ReportStatus does nothing.
+func (n *NoOpStatusReporter) ReportStatus(ctx context.Context, deploymentID string, status models.Status, containerID string, errorMessage string) error {
+	return nil
+}
 
 // Common errors returned by DeploymentManager operations.
 var (
@@ -56,6 +71,8 @@ type Manager interface {
 	MaxSlots() int32
 	// HasCapacity returns true if there is at least one available slot.
 	HasCapacity() bool
+	// SetStatusReporter sets the status reporter for reporting status changes to control plane.
+	SetStatusReporter(reporter StatusReporter)
 }
 
 // ManagerConfig holds configuration for the deployment manager.
@@ -77,13 +94,14 @@ func DefaultManagerConfig() ManagerConfig {
 
 // manager implements the Manager interface.
 type manager struct {
-	config        ManagerConfig
-	podmanClient  podman.Client
-	stateStore    state.StateStore
-	healthChecker health.Checker
-	nixFetcher    nix.Fetcher
-	logStreamer   logs.Streamer
-	router        *router.CaddyRouter
+	config         ManagerConfig
+	podmanClient   podman.Client
+	stateStore     state.StateStore
+	healthChecker  health.Checker
+	nixFetcher     nix.Fetcher
+	logStreamer    logs.Streamer
+	router         *router.CaddyRouter
+	statusReporter StatusReporter
 
 	// deployments tracks active deployments by ID
 	deployments map[string]*deploymentContext
@@ -130,11 +148,18 @@ func NewManager(
 		nixFetcher:        nixFetcher,
 		router:            caddyRouter,
 		logStreamer:       logStreamer,
+		statusReporter:    &NoOpStatusReporter{}, // Default to no-op
 		deployments:       make(map[string]*deploymentContext),
 		maxSlots:          maxSlots,
 		activeDeployments: 0,
 		shutdownCh:        make(chan struct{}),
 	}
+}
+
+// SetStatusReporter sets the status reporter for the manager.
+// This should be called after creating the manager but before starting deployments.
+func (m *manager) SetStatusReporter(reporter StatusReporter) {
+	m.statusReporter = reporter
 }
 
 // ListDeployments returns all deployments with their current status.
@@ -348,6 +373,14 @@ func (m *manager) runDeployment(ctx context.Context, dc *deploymentContext, req 
 	if err := m.transitionState(dc, models.StatusStarting); err != nil {
 		m.failDeployment(dc, fmt.Sprintf("failed to transition to starting: %v", err))
 		return
+	}
+
+	// Clean up any existing container with the same name before creating a new one
+	// This handles cases where a previous deployment left a container behind
+	containerName := podman.ContainerNameFromDeploymentID(req.DeploymentID)
+	if err := m.podmanClient.RemoveContainer(ctx, containerName, true); err != nil {
+		// Log but don't fail - the container might not exist
+		log.Printf("debug: cleanup of existing container %s: %v", containerName, err)
 	}
 
 	var containerID string
@@ -651,7 +684,7 @@ func (m *manager) createNixContainerSpecWithEnvMerge(req *models.DeployRequest, 
 
 	return &podman.ContainerSpec{
 		Name:    podman.ContainerNameFromDeploymentID(req.DeploymentID),
-		Image:   "docker.io/library/alpine:latest", // Minimal base for Nix
+		Image:   "docker.io/library/busybox:latest", // BusyBox base for Nix - **Validates: Requirements 23.6**
 		Command: []string{entryPoint},
 		Env:     env,
 		Mounts: []podman.Mount{
@@ -805,7 +838,7 @@ func (m *manager) createNixContainerSpec(req *models.DeployRequest) *podman.Cont
 
 	return &podman.ContainerSpec{
 		Name:    podman.ContainerNameFromDeploymentID(req.DeploymentID),
-		Image:   "docker.io/library/alpine:latest", // Minimal base for Nix
+		Image:   "docker.io/library/busybox:latest", // BusyBox base for Nix - **Validates: Requirements 23.6**
 		Command: []string{entryPoint},
 		Env:     env,
 		Mounts: []podman.Mount{
@@ -828,18 +861,38 @@ func (m *manager) createNixContainerSpec(req *models.DeployRequest) *podman.Cont
 }
 
 // findExecutableInStorePath finds the executable in a Nix store path.
-// It looks in the bin/ directory and returns the first executable found.
+// It looks in the bin/ directory and returns the appropriate executable.
+// Priority: start-*.sh (for databases) > entrypoint.sh > first non-hidden executable
 func findExecutableInStorePath(storePath string) string {
 	binDir := filepath.Join(storePath, "bin")
 	entries, err := os.ReadDir(binDir)
-	if err == nil && len(entries) > 0 {
-		for _, entry := range entries {
-			if !entry.IsDir() {
-				return filepath.Join(binDir, entry.Name())
-			}
+	if err != nil || len(entries) == 0 {
+		// Fallback to the store path itself (shouldn't happen with proper Nix packages)
+		return storePath
+	}
+
+	// First, look for start-*.sh scripts (preferred for database services)
+	// These are the actual startup scripts that work correctly
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasPrefix(entry.Name(), "start-") && strings.HasSuffix(entry.Name(), ".sh") {
+			return filepath.Join(binDir, entry.Name())
 		}
 	}
-	// Fallback to the store path itself (shouldn't happen with proper Nix packages)
+
+	// Second, look for entrypoint.sh
+	entrypointPath := filepath.Join(binDir, "entrypoint.sh")
+	if _, err := os.Stat(entrypointPath); err == nil {
+		return entrypointPath
+	}
+
+	// Third, return the first non-hidden executable
+	for _, entry := range entries {
+		if !entry.IsDir() && !strings.HasPrefix(entry.Name(), ".") {
+			return filepath.Join(binDir, entry.Name())
+		}
+	}
+
+	// Fallback to the store path itself
 	return storePath
 }
 
@@ -886,6 +939,15 @@ func (m *manager) transitionState(dc *deploymentContext, newStatus models.Status
 		return fmt.Errorf("failed to persist state transition: %w", err)
 	}
 
+	// Report status change to control plane (async, don't block on failure)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := m.statusReporter.ReportStatus(ctx, dc.state.DeploymentID, newStatus, dc.state.ContainerID, ""); err != nil {
+			log.Printf("warning: failed to report status change for %s: %v", dc.state.DeploymentID, err)
+		}
+	}()
+
 	return nil
 }
 
@@ -898,10 +960,21 @@ func (m *manager) failDeployment(dc *deploymentContext, message string) {
 	dc.state.Status = models.StatusFailed
 	dc.state.ErrorMessage = message
 	dc.state.UpdatedAt = time.Now()
+	deploymentID := dc.state.DeploymentID
+	containerID := dc.state.ContainerID
 	dc.mu.Unlock()
 
 	// Persist failed state
 	_ = m.stateStore.SaveDeployment(dc.state)
+
+	// Report failure to control plane (async, don't block on failure)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := m.statusReporter.ReportStatus(ctx, deploymentID, models.StatusFailed, containerID, message); err != nil {
+			log.Printf("warning: failed to report failure for %s: %v", deploymentID, err)
+		}
+	}()
 
 	// Release the capacity slot (Requirement 14.4)
 	m.releaseSlot()
@@ -954,6 +1027,7 @@ func (m *manager) handleContainerExit(ctx context.Context, dc *deploymentContext
 	artifact := dc.state.Artifact
 	buildType := dc.state.BuildType
 	config := dc.state.Config
+	oldContainerID := dc.state.ContainerID
 	dc.mu.Unlock()
 
 	// Check if we've exceeded max restarts
@@ -970,6 +1044,15 @@ func (m *manager) handleContainerExit(ctx context.Context, dc *deploymentContext
 
 	// Persist updated restart count
 	_ = m.stateStore.SaveDeployment(dc.state)
+
+	// Remove the old container before creating a new one
+	// This prevents "container name already in use" errors
+	if oldContainerID != "" {
+		if err := m.podmanClient.RemoveContainer(ctx, oldContainerID, true); err != nil {
+			// Log but don't fail - the container might already be removed
+			log.Printf("warning: failed to remove old container %s: %v", oldContainerID, err)
+		}
+	}
 
 	// Attempt restart
 	req := &models.DeployRequest{
@@ -1121,10 +1204,16 @@ func (m *manager) Reconcile(ctx context.Context) error {
 
 		if !exists {
 			// Container doesn't exist - mark deployment as failed if it was running
+			// and clean up from state store
 			if ds.Status == models.StatusRunning || ds.Status == models.StatusStarting {
 				ds.Status = models.StatusFailed
+				ds.ErrorMessage = "container not found during reconciliation"
 				ds.UpdatedAt = time.Now()
 				_ = m.stateStore.SaveDeployment(ds)
+			}
+			// Clean up failed/stopped deployments from state store
+			if ds.Status == models.StatusFailed || ds.Status == models.StatusStopped {
+				_ = m.stateStore.DeleteDeployment(ds.DeploymentID)
 			}
 			continue
 		}
