@@ -1,5 +1,6 @@
 # Build artifacts
 bin/
+agent
 
 # Agent state (created during dev)
 .agent-state/
@@ -8,11 +9,23 @@ bin/
 result
 result-*
 
+# Property test artifacts (rapid)
+**/testdata/rapid/
+
 # IDE
 .idea/
 .vscode/
 *.swp
 *.swo
 
+# Kiro
+.kiro/
+
 # OS
 .DS_Store
+
+# Go test artifacts
+*.test
+*.out
+coverage.*
+*.prof
