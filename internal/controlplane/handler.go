@@ -11,7 +11,79 @@ import (
 	"github.com/narvanalabs/node-agent/internal/deployment"
 	"github.com/narvanalabs/node-agent/internal/logs"
 	"github.com/narvanalabs/node-agent/internal/models"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+// StatusReporterImpl implements the deployment.StatusReporter interface
+// using the control plane client.
+type StatusReporterImpl struct {
+	client *Client
+	logger *slog.Logger
+}
+
+// NewStatusReporter creates a new StatusReporterImpl.
+func NewStatusReporter(client *Client, logger *slog.Logger) *StatusReporterImpl {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &StatusReporterImpl{
+		client: client,
+		logger: logger,
+	}
+}
+
+// ReportStatus reports a deployment status change to the control plane.
+func (r *StatusReporterImpl) ReportStatus(ctx context.Context, deploymentID string, status models.Status, containerID string, errorMessage string) error {
+	if r.client == nil {
+		return fmt.Errorf("control plane client not available")
+	}
+
+	report := &pb.StatusReport{
+		DeploymentId: deploymentID,
+		Status:       convertStatusToProto(status),
+		ContainerId:  containerID,
+		ErrorMessage: errorMessage,
+		StartedAt:    timestamppb.Now(),
+	}
+
+	if err := r.client.ReportStatus(ctx, report); err != nil {
+		r.logger.Warn("failed to report status to control plane",
+			"deployment_id", deploymentID,
+			"status", status,
+			"error", err,
+		)
+		return err
+	}
+
+	r.logger.Debug("reported status to control plane",
+		"deployment_id", deploymentID,
+		"status", status,
+	)
+	return nil
+}
+
+// convertStatusToProto converts internal status to proto status.
+func convertStatusToProto(status models.Status) pb.DeploymentStatus {
+	switch status {
+	case models.StatusPending:
+		return pb.DeploymentStatus_STATUS_PENDING
+	case models.StatusStarting:
+		return pb.DeploymentStatus_STATUS_STARTING
+	case models.StatusRunning:
+		return pb.DeploymentStatus_STATUS_RUNNING
+	case models.StatusStopping:
+		return pb.DeploymentStatus_STATUS_STOPPING
+	case models.StatusStopped:
+		return pb.DeploymentStatus_STATUS_STOPPED
+	case models.StatusFailed:
+		return pb.DeploymentStatus_STATUS_FAILED
+	default:
+		return pb.DeploymentStatus_STATUS_UNKNOWN
+	}
+}
+
+// Ensure StatusReporterImpl implements deployment.StatusReporter
+var _ deployment.StatusReporter = (*StatusReporterImpl)(nil)
 
 // DeploymentCommandHandler implements the CommandHandler interface
 // and bridges gRPC commands to the deployment manager.
@@ -162,6 +234,7 @@ func (h *DeploymentCommandHandler) convertDeployRequest(req *pb.CPDeployRequest)
 	deployReq := &models.DeployRequest{
 		DeploymentID: req.DeploymentId,
 		AppID:        req.AppId,
+		AppName:      req.AppName,
 		ServiceName:  req.ServiceName,
 		Artifact:     req.Artifact,
 		BuildType:    convertBuildType(req.BuildType),
