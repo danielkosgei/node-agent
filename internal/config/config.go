@@ -24,6 +24,10 @@ type Config struct {
 	ShutdownTimeout          time.Duration `json:"shutdown_timeout"`
 	MaxRestarts              int           `json:"max_restarts"`
 	MaxConcurrentDeployments int           `json:"max_concurrent_deployments"`
+	// AgePrivateKey is the age private key for decrypting SOPS-encrypted secrets.
+	// Format: AGE-SECRET-KEY-1... (Bech32 encoded)
+	// This key must correspond to the public key used by the control plane for encryption.
+	AgePrivateKey string `json:"age_private_key"`
 }
 
 // ValidationError represents a configuration validation error.
@@ -106,6 +110,7 @@ func (l *ConfigLoader) loadFromFile(path string, cfg *Config) error {
 		ShutdownTimeout          string `json:"shutdown_timeout"`
 		MaxRestarts              int    `json:"max_restarts"`
 		MaxConcurrentDeployments int    `json:"max_concurrent_deployments"`
+		AgePrivateKey            string `json:"age_private_key"`
 	}
 
 	var jc jsonConfig
@@ -161,6 +166,9 @@ func (l *ConfigLoader) loadFromFile(path string, cfg *Config) error {
 	if jc.MaxConcurrentDeployments != 0 {
 		cfg.MaxConcurrentDeployments = jc.MaxConcurrentDeployments
 	}
+	if jc.AgePrivateKey != "" {
+		cfg.AgePrivateKey = jc.AgePrivateKey
+	}
 
 	return nil
 }
@@ -215,6 +223,9 @@ func (l *ConfigLoader) loadFromEnv(cfg *Config) {
 		if n, err := strconv.Atoi(v); err == nil {
 			cfg.MaxConcurrentDeployments = n
 		}
+	}
+	if v := os.Getenv("AGENT_AGE_PRIVATE_KEY"); v != "" {
+		cfg.AgePrivateKey = v
 	}
 }
 
