@@ -45,6 +45,7 @@ type ContainerInfo struct {
 	Created      time.Time             `json:"Created"`
 	Labels       map[string]string     `json:"Labels"`
 	PortMappings []models.PortMapping  `json:"port_mappings,omitempty"`
+	ExitCode     int                   `json:"exit_code"` // Exit code from container state
 }
 
 // LogOptions defines options for retrieving container logs.
@@ -407,7 +408,8 @@ func (c *HTTPClient) InspectContainer(ctx context.Context, containerID string) (
 		Created time.Time `json:"Created"`
 		Image   string    `json:"Image"`
 		State   struct {
-			Status string `json:"Status"`
+			Status   string `json:"Status"`
+			ExitCode int    `json:"ExitCode"`
 		} `json:"State"`
 		Config struct {
 			Labels map[string]string `json:"Labels"`
@@ -455,6 +457,7 @@ func (c *HTTPClient) InspectContainer(ctx context.Context, containerID string) (
 		Created:      inspectResp.Created,
 		Labels:       inspectResp.Config.Labels,
 		PortMappings: portMappings,
+		ExitCode:     inspectResp.State.ExitCode,
 	}, nil
 }
 
