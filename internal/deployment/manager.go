@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/narvanalabs/node-agent/internal/health"
@@ -652,6 +654,9 @@ func (m *manager) createNixContainerSpecWithEnvMerge(req *models.DeployRequest, 
 	// Merge env vars: app-level -> service-level -> secrets
 	env := make(map[string]string)
 
+	// Set SSL_CERT_FILE for Go binaries to find CA certificates in Alpine
+	env["SSL_CERT_FILE"] = "/etc/ssl/certs/ca-certificates.crt"
+
 	// First, add app-level env vars
 	for k, v := range req.AppEnvVars {
 		env[k] = v
@@ -684,7 +689,7 @@ func (m *manager) createNixContainerSpecWithEnvMerge(req *models.DeployRequest, 
 
 	return &podman.ContainerSpec{
 		Name:    podman.ContainerNameFromDeploymentID(req.DeploymentID),
-		Image:   "docker.io/library/busybox:latest", // BusyBox base for Nix - **Validates: Requirements 23.6**
+		Image:   "docker.io/library/alpine:latest", // Alpine base for Nix (includes CA certificates for TLS)
 		Command: []string{entryPoint},
 		Env:     env,
 		Mounts: []podman.Mount{
@@ -819,6 +824,10 @@ func (m *manager) createContainerSpec(req *models.DeployRequest) *podman.Contain
 func (m *manager) createNixContainerSpec(req *models.DeployRequest) *podman.ContainerSpec {
 	// Merge env vars and secrets
 	env := make(map[string]string)
+
+	// Set SSL_CERT_FILE for Go binaries to find CA certificates in Alpine
+	env["SSL_CERT_FILE"] = "/etc/ssl/certs/ca-certificates.crt"
+
 	for k, v := range req.Config.EnvVars {
 		env[k] = v
 	}
@@ -838,7 +847,7 @@ func (m *manager) createNixContainerSpec(req *models.DeployRequest) *podman.Cont
 
 	return &podman.ContainerSpec{
 		Name:    podman.ContainerNameFromDeploymentID(req.DeploymentID),
-		Image:   "docker.io/library/busybox:latest", // BusyBox base for Nix - **Validates: Requirements 23.6**
+		Image:   "docker.io/library/alpine:latest", // Alpine base for Nix (includes CA certificates for TLS)
 		Command: []string{entryPoint},
 		Env:     env,
 		Mounts: []podman.Mount{
@@ -894,6 +903,248 @@ func findExecutableInStorePath(storePath string) string {
 
 	// Fallback to the store path itself
 	return storePath
+}
+
+// classifyExitCode determines the exit type from an exit code.
+// Exit code 0 = clean_exit, 1-128 = crash, 129+ = signal (code - 128 = signal number)
+// **Validates: Requirements 3.1, 3.2, 3.3**
+func classifyExitCode(exitCode int) (exitType string, signal string) {
+	switch {
+	case exitCode == 0:
+		return "clean_exit", ""
+	case exitCode >= 1 && exitCode <= 128:
+		return "crash", ""
+	case exitCode >= 129 && exitCode <= 255:
+		signalNum := exitCode - 128
+		signalName := signalNumberToName(signalNum)
+		return "signal", signalName
+	default:
+		// For exit codes outside 0-255 range, treat as crash
+		return "crash", ""
+	}
+}
+
+// signalNumberToName converts a signal number to its name.
+// Maps common signals: SIGKILL(9), SIGTERM(15), SIGSEGV(11)
+func signalNumberToName(signalNum int) string {
+	// Map common signals to their names
+	signalNames := map[int]string{
+		int(syscall.SIGHUP):    "SIGHUP",
+		int(syscall.SIGINT):    "SIGINT",
+		int(syscall.SIGQUIT):   "SIGQUIT",
+		int(syscall.SIGILL):    "SIGILL",
+		int(syscall.SIGTRAP):   "SIGTRAP",
+		int(syscall.SIGABRT):   "SIGABRT",
+		int(syscall.SIGBUS):    "SIGBUS",
+		int(syscall.SIGFPE):    "SIGFPE",
+		int(syscall.SIGKILL):   "SIGKILL",
+		int(syscall.SIGUSR1):   "SIGUSR1",
+		int(syscall.SIGSEGV):   "SIGSEGV",
+		int(syscall.SIGUSR2):   "SIGUSR2",
+		int(syscall.SIGPIPE):   "SIGPIPE",
+		int(syscall.SIGALRM):   "SIGALRM",
+		int(syscall.SIGTERM):   "SIGTERM",
+		int(syscall.SIGCHLD):   "SIGCHLD",
+		int(syscall.SIGCONT):   "SIGCONT",
+		int(syscall.SIGSTOP):   "SIGSTOP",
+		int(syscall.SIGTSTP):   "SIGTSTP",
+		int(syscall.SIGTTIN):   "SIGTTIN",
+		int(syscall.SIGTTOU):   "SIGTTOU",
+		int(syscall.SIGURG):    "SIGURG",
+		int(syscall.SIGXCPU):   "SIGXCPU",
+		int(syscall.SIGXFSZ):   "SIGXFSZ",
+		int(syscall.SIGVTALRM): "SIGVTALRM",
+		int(syscall.SIGPROF):   "SIGPROF",
+		int(syscall.SIGWINCH):  "SIGWINCH",
+		int(syscall.SIGIO):     "SIGIO",
+		int(syscall.SIGSYS):    "SIGSYS",
+	}
+
+	if name, ok := signalNames[signalNum]; ok {
+		return name
+	}
+	return fmt.Sprintf("SIG%d", signalNum)
+}
+
+// truncateOutput limits output to maxLines, keeping the last lines.
+// **Validates: Requirements 1.3**
+func truncateOutput(output string, maxLines int) string {
+	if maxLines <= 0 {
+		return ""
+	}
+	lines := strings.Split(output, "\n")
+	if len(lines) <= maxLines {
+		return output
+	}
+	// Keep the last maxLines lines
+	return strings.Join(lines[len(lines)-maxLines:], "\n")
+}
+
+// demuxDockerStream parses Docker/Podman multiplexed stream format and extracts the log content.
+// The stream format has 8-byte headers: 1 byte stream type (1=stdout, 2=stderr), 3 bytes padding, 4 bytes big-endian length.
+// Returns the demultiplexed log content as a string.
+func demuxDockerStream(data []byte) string {
+	var result strings.Builder
+	pos := 0
+
+	for pos < len(data) {
+		// Check if we have enough bytes for a header
+		if pos+8 > len(data) {
+			// Not enough bytes for header, append remaining as-is (might be plain text)
+			remaining := string(data[pos:])
+			if isValidUTF8(remaining) {
+				result.WriteString(remaining)
+			}
+			break
+		}
+
+		// Check if this looks like a multiplexed stream header
+		// Stream type should be 0 (stdin), 1 (stdout), or 2 (stderr)
+		streamType := data[pos]
+		if streamType > 2 {
+			// Doesn't look like a multiplexed stream, treat as plain text
+			remaining := string(data[pos:])
+			if isValidUTF8(remaining) {
+				result.WriteString(remaining)
+			}
+			break
+		}
+
+		// Parse the 4-byte big-endian length (bytes 4-7)
+		length := int(data[pos+4])<<24 | int(data[pos+5])<<16 | int(data[pos+6])<<8 | int(data[pos+7])
+
+		// Sanity check the length
+		if length < 0 || length > 1024*1024 { // Max 1MB per message
+			// Invalid length, treat remaining as plain text
+			remaining := string(data[pos:])
+			if isValidUTF8(remaining) {
+				result.WriteString(remaining)
+			}
+			break
+		}
+
+		// Move past the header
+		pos += 8
+
+		// Extract the message content
+		if pos+length > len(data) {
+			// Not enough data for the full message, take what we have
+			length = len(data) - pos
+		}
+
+		if length > 0 {
+			content := string(data[pos : pos+length])
+			if isValidUTF8(content) {
+				result.WriteString(content)
+			}
+		}
+
+		pos += length
+	}
+
+	return result.String()
+}
+
+// isValidUTF8 checks if a string contains only valid UTF-8 characters.
+func isValidUTF8(s string) bool {
+	for i := 0; i < len(s); {
+		r, size := decodeRune(s[i:])
+		if r == '\uFFFD' && size == 1 {
+			return false
+		}
+		i += size
+	}
+	return true
+}
+
+// decodeRune decodes the first UTF-8 rune from the string.
+// Returns the rune and its byte length.
+func decodeRune(s string) (rune, int) {
+	if len(s) == 0 {
+		return '\uFFFD', 0
+	}
+	b := s[0]
+	if b < 0x80 {
+		return rune(b), 1
+	}
+	if b < 0xC0 {
+		return '\uFFFD', 1
+	}
+	if b < 0xE0 {
+		if len(s) < 2 {
+			return '\uFFFD', 1
+		}
+		return rune(b&0x1F)<<6 | rune(s[1]&0x3F), 2
+	}
+	if b < 0xF0 {
+		if len(s) < 3 {
+			return '\uFFFD', 1
+		}
+		return rune(b&0x0F)<<12 | rune(s[1]&0x3F)<<6 | rune(s[2]&0x3F), 3
+	}
+	if len(s) < 4 {
+		return '\uFFFD', 1
+	}
+	return rune(b&0x07)<<18 | rune(s[1]&0x3F)<<12 | rune(s[2]&0x3F)<<6 | rune(s[3]&0x3F), 4
+}
+
+// sanitizeUTF8 removes invalid UTF-8 sequences from a string.
+func sanitizeUTF8(s string) string {
+	var result strings.Builder
+	result.Grow(len(s))
+	for i := 0; i < len(s); {
+		r, size := decodeRune(s[i:])
+		if r != '\uFFFD' || size != 1 {
+			result.WriteRune(r)
+		}
+		i += size
+	}
+	return result.String()
+}
+
+// captureCrashDiagnostics fetches container exit info and logs before removal.
+// Returns CrashInfo with exit code, signal (if applicable), and last output lines.
+// **Validates: Requirements 1.1, 1.2, 1.3, 1.5**
+func (m *manager) captureCrashDiagnostics(ctx context.Context, containerID string) *models.CrashInfo {
+	crashInfo := &models.CrashInfo{
+		CapturedAt: time.Now(),
+	}
+
+	// Get container exit code from inspection
+	containerInfo, err := m.podmanClient.InspectContainer(ctx, containerID)
+	if err != nil {
+		log.Printf("warning: failed to inspect container for crash diagnostics (container_id=%s): %v", containerID, err)
+		// Use -1 to indicate unknown exit code
+		crashInfo.ExitCode = -1
+		crashInfo.ExitType = "crash"
+	} else {
+		crashInfo.ExitCode = containerInfo.ExitCode
+		crashInfo.ExitType, crashInfo.Signal = classifyExitCode(containerInfo.ExitCode)
+	}
+
+	// Get last 100 lines of container logs
+	logsReader, err := m.podmanClient.GetLogs(ctx, containerID, podman.LogOptions{
+		Tail: 100,
+	})
+	if err != nil {
+		log.Printf("warning: failed to get container logs for crash diagnostics (container_id=%s): %v", containerID, err)
+		crashInfo.LastOutput = fmt.Sprintf("[failed to capture logs: %v]", err)
+	} else {
+		defer logsReader.Close()
+		logBytes, err := io.ReadAll(logsReader)
+		if err != nil {
+			log.Printf("warning: failed to read container logs for crash diagnostics (container_id=%s): %v", containerID, err)
+			crashInfo.LastOutput = fmt.Sprintf("[failed to read logs: %v]", err)
+		} else {
+			// Demultiplex Docker/Podman stream format and sanitize UTF-8
+			logContent := demuxDockerStream(logBytes)
+			logContent = sanitizeUTF8(logContent)
+			// Truncate to last 100 lines if needed
+			crashInfo.LastOutput = truncateOutput(logContent, 100)
+		}
+	}
+
+	return crashInfo
 }
 
 
@@ -952,26 +1203,41 @@ func (m *manager) transitionState(dc *deploymentContext, newStatus models.Status
 }
 
 // failDeployment marks a deployment as failed with an error message.
+// **Validates: Requirements 1.4, 2.2**
 func (m *manager) failDeployment(dc *deploymentContext, message string) {
-	// Log the failure for debugging
-	log.Printf("ERROR deployment failed: deployment_id=%s error=%s", dc.state.DeploymentID, message)
-
 	dc.mu.Lock()
 	dc.state.Status = models.StatusFailed
-	dc.state.ErrorMessage = message
+
+	// Include last captured output in error message if crash info is available
+	// **Validates: Requirements 1.4**
+	errorMessage := message
+	if dc.state.CrashInfo != nil && dc.state.CrashInfo.LastOutput != "" {
+		// Truncate output for error message (keep last 500 chars for readability)
+		lastOutput := dc.state.CrashInfo.LastOutput
+		if len(lastOutput) > 500 {
+			lastOutput = "..." + lastOutput[len(lastOutput)-500:]
+		}
+		errorMessage = fmt.Sprintf("%s\n\nLast container output:\n%s", message, lastOutput)
+	}
+
+	dc.state.ErrorMessage = errorMessage
 	dc.state.UpdatedAt = time.Now()
 	deploymentID := dc.state.DeploymentID
 	containerID := dc.state.ContainerID
 	dc.mu.Unlock()
 
-	// Persist failed state
+	// Log the failure for debugging
+	log.Printf("ERROR deployment failed: deployment_id=%s error=%s", deploymentID, message)
+
+	// Persist failed state (includes CrashInfo)
 	_ = m.stateStore.SaveDeployment(dc.state)
 
-	// Report failure to control plane (async, don't block on failure)
+	// Report failure to control plane with diagnostics
+	// **Validates: Requirements 2.2**
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := m.statusReporter.ReportStatus(ctx, deploymentID, models.StatusFailed, containerID, message); err != nil {
+		if err := m.statusReporter.ReportStatus(ctx, deploymentID, models.StatusFailed, containerID, errorMessage); err != nil {
 			log.Printf("warning: failed to report failure for %s: %v", deploymentID, err)
 		}
 	}()
@@ -1020,6 +1286,7 @@ func (m *manager) monitorContainer(ctx context.Context, dc *deploymentContext) {
 }
 
 // handleContainerExit handles an unexpected container exit.
+// **Validates: Requirements 1.1, 1.2, 2.1**
 func (m *manager) handleContainerExit(ctx context.Context, dc *deploymentContext) {
 	dc.mu.Lock()
 	restartCount := dc.state.RestartCount
@@ -1029,6 +1296,36 @@ func (m *manager) handleContainerExit(ctx context.Context, dc *deploymentContext
 	config := dc.state.Config
 	oldContainerID := dc.state.ContainerID
 	dc.mu.Unlock()
+
+	// Capture crash diagnostics BEFORE restart attempt
+	// **Validates: Requirements 1.1, 1.2**
+	var crashInfo *models.CrashInfo
+	if oldContainerID != "" {
+		crashInfo = m.captureCrashDiagnostics(ctx, oldContainerID)
+
+		// Store CrashInfo in deployment state
+		dc.mu.Lock()
+		dc.state.CrashInfo = crashInfo
+		dc.state.UpdatedAt = time.Now()
+		dc.mu.Unlock()
+
+		// Log exit with diagnostics (exit code, type, truncated output)
+		outputPreview := crashInfo.LastOutput
+		if len(outputPreview) > 200 {
+			outputPreview = outputPreview[:200] + "..."
+		}
+		if crashInfo.Signal != "" {
+			log.Printf("container exit detected: deployment_id=%s exit_code=%d exit_type=%s signal=%s output_preview=%q",
+				deploymentID, crashInfo.ExitCode, crashInfo.ExitType, crashInfo.Signal, outputPreview)
+		} else {
+			log.Printf("container exit detected: deployment_id=%s exit_code=%d exit_type=%s output_preview=%q",
+				deploymentID, crashInfo.ExitCode, crashInfo.ExitType, outputPreview)
+		}
+
+		// Persist crash info immediately
+		// **Validates: Requirements 2.1**
+		_ = m.stateStore.SaveDeployment(dc.state)
+	}
 
 	// Check if we've exceeded max restarts
 	if restartCount >= m.config.MaxRestarts {
