@@ -180,6 +180,15 @@ type RuntimeConfig struct {
 	HealthCheck  *HealthCheckConfig `json:"health_check,omitempty"`
 }
 
+// CrashInfo holds diagnostic information about a container crash.
+type CrashInfo struct {
+	ExitCode   int       `json:"exit_code"`
+	Signal     string    `json:"signal,omitempty"`      // e.g., "SIGKILL", "SIGTERM"
+	ExitType   string    `json:"exit_type"`             // "crash", "clean_exit", "signal"
+	LastOutput string    `json:"last_output,omitempty"` // Last N lines of stdout/stderr
+	CapturedAt time.Time `json:"captured_at"`
+}
+
 // DeploymentState represents the persisted state of a deployment.
 type DeploymentState struct {
 	DeploymentID string        `json:"deployment_id"`
@@ -197,6 +206,9 @@ type DeploymentState struct {
 
 	// ErrorMessage contains error details if the deployment failed
 	ErrorMessage string `json:"error_message,omitempty"`
+
+	// CrashInfo contains diagnostic information from the last container crash
+	CrashInfo *CrashInfo `json:"crash_info,omitempty"`
 }
 
 // DeploymentStatus represents the current status of a deployment for API responses.
