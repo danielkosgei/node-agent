@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -280,17 +282,36 @@ func generateDeployRequest(t *rapid.T) *models.DeployRequest {
 type mockPodmanClient struct {
 	mu         sync.Mutex
 	containers map[string]*podman.ContainerInfo
+	logs       map[string]string // containerID -> log output
 	pullErr    error
 	createErr  error
 	startErr   error
 	stopErr    error
 	removeErr  error
+	logsErr    error
 }
 
 func newMockPodmanClient() *mockPodmanClient {
 	return &mockPodmanClient{
 		containers: make(map[string]*podman.ContainerInfo),
+		logs:       make(map[string]string),
 	}
+}
+
+// setContainerExitCode sets the exit code for a container.
+func (m *mockPodmanClient) setContainerExitCode(containerID string, exitCode int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if c, ok := m.containers[containerID]; ok {
+		c.ExitCode = exitCode
+	}
+}
+
+// setContainerLogs sets the log output for a container.
+func (m *mockPodmanClient) setContainerLogs(containerID string, logs string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.logs[containerID] = logs
 }
 
 func (m *mockPodmanClient) Ping(ctx context.Context) error {
@@ -309,12 +330,13 @@ func (m *mockPodmanClient) CreateContainer(ctx context.Context, spec *podman.Con
 	defer m.mu.Unlock()
 	id := "container-" + spec.Name
 	m.containers[id] = &podman.ContainerInfo{
-		ID:      id,
-		Name:    spec.Name,
-		Image:   spec.Image,
-		State:   "created",
-		Created: time.Now(),
-		Labels:  spec.Labels,
+		ID:       id,
+		Name:     spec.Name,
+		Image:    spec.Image,
+		State:    "created",
+		Created:  time.Now(),
+		Labels:   spec.Labels,
+		ExitCode: 0,
 	}
 	return id, nil
 }
@@ -377,6 +399,14 @@ func (m *mockPodmanClient) PullImage(ctx context.Context, imageRef string) error
 }
 
 func (m *mockPodmanClient) GetLogs(ctx context.Context, containerID string, opts podman.LogOptions) (io.ReadCloser, error) {
+	if m.logsErr != nil {
+		return nil, m.logsErr
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if logOutput, ok := m.logs[containerID]; ok {
+		return io.NopCloser(strings.NewReader(logOutput)), nil
+	}
 	return io.NopCloser(&emptyReader{}), nil
 }
 
@@ -578,3 +608,591 @@ var (
 	_ nix.Fetcher     = (*mockNixFetcher)(nil)
 	_ logs.Streamer   = (*mockLogStreamer)(nil)
 )
+
+
+// **Feature: deployment-crash-diagnostics, Property 5: Exit type correctly classified**
+// **Validates: Requirements 3.1, 3.2, 3.3**
+func TestExitCodeClassification(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		// Generate random exit code in the valid range 0-255
+		exitCode := rapid.IntRange(0, 255).Draw(t, "exitCode")
+
+		exitType, signal := classifyExitCode(exitCode)
+
+		// Verify classification based on exit code ranges
+		switch {
+		case exitCode == 0:
+			// Exit code 0 should be classified as clean_exit
+			if exitType != "clean_exit" {
+				t.Fatalf("exit code 0: expected exitType 'clean_exit', got %q", exitType)
+			}
+			if signal != "" {
+				t.Fatalf("exit code 0: expected empty signal, got %q", signal)
+			}
+
+		case exitCode >= 1 && exitCode <= 128:
+			// Exit codes 1-128 should be classified as crash
+			if exitType != "crash" {
+				t.Fatalf("exit code %d: expected exitType 'crash', got %q", exitCode, exitType)
+			}
+			if signal != "" {
+				t.Fatalf("exit code %d: expected empty signal, got %q", exitCode, signal)
+			}
+
+		case exitCode >= 129 && exitCode <= 255:
+			// Exit codes 129-255 should be classified as signal
+			if exitType != "signal" {
+				t.Fatalf("exit code %d: expected exitType 'signal', got %q", exitCode, exitType)
+			}
+			// Signal should not be empty
+			if signal == "" {
+				t.Fatalf("exit code %d: expected non-empty signal name", exitCode)
+			}
+			// Verify signal number matches exit code - 128
+			expectedSignalNum := exitCode - 128
+			expectedSignalName := signalNumberToName(expectedSignalNum)
+			if signal != expectedSignalName {
+				t.Fatalf("exit code %d: expected signal %q, got %q", exitCode, expectedSignalName, signal)
+			}
+		}
+	})
+}
+
+// TestExitCodeClassificationCommonSignals tests that common signals are correctly named.
+// **Feature: deployment-crash-diagnostics, Property 5: Exit type correctly classified**
+// **Validates: Requirements 3.3**
+func TestExitCodeClassificationCommonSignals(t *testing.T) {
+	// Test common signals explicitly mentioned in requirements
+	testCases := []struct {
+		exitCode       int
+		expectedType   string
+		expectedSignal string
+	}{
+		{137, "signal", "SIGKILL"},  // 128 + 9 = SIGKILL
+		{143, "signal", "SIGTERM"},  // 128 + 15 = SIGTERM
+		{139, "signal", "SIGSEGV"},  // 128 + 11 = SIGSEGV
+	}
+
+	for _, tc := range testCases {
+		exitType, signal := classifyExitCode(tc.exitCode)
+		if exitType != tc.expectedType {
+			t.Errorf("exit code %d: expected exitType %q, got %q", tc.exitCode, tc.expectedType, exitType)
+		}
+		if signal != tc.expectedSignal {
+			t.Errorf("exit code %d: expected signal %q, got %q", tc.exitCode, tc.expectedSignal, signal)
+		}
+	}
+}
+
+// TestSignalNumberToName tests that signal numbers are correctly mapped to names.
+func TestSignalNumberToName(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		// Generate signal numbers in the valid range 1-31 (common Unix signals)
+		signalNum := rapid.IntRange(1, 31).Draw(t, "signalNum")
+
+		signalName := signalNumberToName(signalNum)
+
+		// Signal name should not be empty
+		if signalName == "" {
+			t.Fatalf("signal number %d: expected non-empty signal name", signalNum)
+		}
+
+		// Known signals should have proper names
+		knownSignals := map[int]string{
+			int(syscall.SIGHUP):  "SIGHUP",
+			int(syscall.SIGINT):  "SIGINT",
+			int(syscall.SIGQUIT): "SIGQUIT",
+			int(syscall.SIGKILL): "SIGKILL",
+			int(syscall.SIGSEGV): "SIGSEGV",
+			int(syscall.SIGTERM): "SIGTERM",
+		}
+
+		if expectedName, ok := knownSignals[signalNum]; ok {
+			if signalName != expectedName {
+				t.Fatalf("signal number %d: expected %q, got %q", signalNum, expectedName, signalName)
+			}
+		}
+	})
+}
+
+// **Feature: deployment-crash-diagnostics, Property 1: Container logs captured before restart**
+// *For any* container exit event, the deployment manager should call GetLogs with Tail >= 100
+// before attempting to restart or remove the container.
+// **Validates: Requirements 1.1, 1.3**
+func TestCrashDiagnosticsCapture(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		// Generate random exit code (0-255)
+		exitCode := rapid.IntRange(0, 255).Draw(t, "exitCode")
+
+		// Generate random log output (0-200 lines to test truncation)
+		numLines := rapid.IntRange(0, 200).Draw(t, "numLines")
+		var logLines []string
+		for i := 0; i < numLines; i++ {
+			line := rapid.StringMatching(`[a-zA-Z0-9 ]{0,80}`).Draw(t, "logLine")
+			logLines = append(logLines, line)
+		}
+		logOutput := strings.Join(logLines, "\n")
+
+		// Create mock podman client with container
+		mockClient := newMockPodmanClient()
+		containerID := "test-container-123"
+		mockClient.containers[containerID] = &podman.ContainerInfo{
+			ID:       containerID,
+			Name:     "test-container",
+			State:    "exited",
+			ExitCode: exitCode,
+		}
+		mockClient.logs[containerID] = logOutput
+
+		// Create manager with mock client
+		mgr := &manager{
+			config:       DefaultManagerConfig(),
+			podmanClient: mockClient,
+		}
+
+		// Capture crash diagnostics
+		ctx := context.Background()
+		crashInfo := mgr.captureCrashDiagnostics(ctx, containerID)
+
+		// Verify crash info is not nil
+		if crashInfo == nil {
+			t.Fatal("expected non-nil CrashInfo")
+		}
+
+		// Verify exit code is captured correctly
+		if crashInfo.ExitCode != exitCode {
+			t.Fatalf("exit code mismatch: expected %d, got %d", exitCode, crashInfo.ExitCode)
+		}
+
+		// Verify exit type is classified correctly
+		expectedExitType, expectedSignal := classifyExitCode(exitCode)
+		if crashInfo.ExitType != expectedExitType {
+			t.Fatalf("exit type mismatch: expected %q, got %q", expectedExitType, crashInfo.ExitType)
+		}
+		if crashInfo.Signal != expectedSignal {
+			t.Fatalf("signal mismatch: expected %q, got %q", expectedSignal, crashInfo.Signal)
+		}
+
+		// Verify logs are captured - LastOutput should match the truncated input
+		// Note: empty lines are valid, so we compare the actual content
+		expectedOutput := truncateOutput(logOutput, 100)
+		if crashInfo.LastOutput != expectedOutput {
+			t.Fatalf("LastOutput mismatch: expected %q, got %q", expectedOutput, crashInfo.LastOutput)
+		}
+
+		// Verify truncation: LastOutput should have at most 100 lines
+		if crashInfo.LastOutput != "" {
+			outputLines := strings.Split(crashInfo.LastOutput, "\n")
+			if len(outputLines) > 100 {
+				t.Fatalf("LastOutput has %d lines, expected at most 100", len(outputLines))
+			}
+		}
+
+		// Verify CapturedAt is set
+		if crashInfo.CapturedAt.IsZero() {
+			t.Fatal("expected non-zero CapturedAt")
+		}
+	})
+}
+
+// TestTruncateOutput tests the truncateOutput helper function.
+// **Feature: deployment-crash-diagnostics, Property 1: Container logs captured before restart**
+// **Validates: Requirements 1.3**
+func TestTruncateOutput(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		// Generate random number of lines (0-500)
+		numLines := rapid.IntRange(0, 500).Draw(t, "numLines")
+		maxLines := rapid.IntRange(1, 200).Draw(t, "maxLines")
+
+		// Generate random lines
+		var lines []string
+		for i := 0; i < numLines; i++ {
+			line := rapid.StringMatching(`[a-zA-Z0-9]{0,50}`).Draw(t, "line")
+			lines = append(lines, line)
+		}
+		input := strings.Join(lines, "\n")
+
+		// Truncate
+		result := truncateOutput(input, maxLines)
+
+		// Verify result has at most maxLines lines
+		if result != "" {
+			resultLines := strings.Split(result, "\n")
+			if len(resultLines) > maxLines {
+				t.Fatalf("truncateOutput returned %d lines, expected at most %d", len(resultLines), maxLines)
+			}
+
+			// If input had more lines than maxLines, verify we kept the last lines
+			if numLines > maxLines {
+				// The result should be the last maxLines lines of input
+				expectedLines := lines[numLines-maxLines:]
+				expected := strings.Join(expectedLines, "\n")
+				if result != expected {
+					t.Fatalf("truncateOutput did not keep the last %d lines", maxLines)
+				}
+			}
+		}
+
+		// If numLines <= maxLines, result should equal input
+		if numLines <= maxLines && numLines > 0 {
+			if result != input {
+				t.Fatalf("truncateOutput modified input when numLines (%d) <= maxLines (%d)", numLines, maxLines)
+			}
+		}
+	})
+}
+
+// TestCrashDiagnosticsCaptureWithErrors tests that crash diagnostics capture handles errors gracefully.
+// **Feature: deployment-crash-diagnostics, Property 6: Log capture failure doesn't block restart**
+// **Validates: Requirements 1.5**
+func TestCrashDiagnosticsCaptureWithErrors(t *testing.T) {
+	// Test with inspect error
+	t.Run("InspectError", func(t *testing.T) {
+		mockClient := newMockPodmanClient()
+		containerID := "nonexistent-container"
+		// Don't add container to mock, so InspectContainer will fail
+
+		mgr := &manager{
+			config:       DefaultManagerConfig(),
+			podmanClient: mockClient,
+		}
+
+		ctx := context.Background()
+		crashInfo := mgr.captureCrashDiagnostics(ctx, containerID)
+
+		// Should still return CrashInfo with default values
+		if crashInfo == nil {
+			t.Fatal("expected non-nil CrashInfo even with inspect error")
+		}
+		if crashInfo.ExitCode != -1 {
+			t.Fatalf("expected exit code -1 for inspect error, got %d", crashInfo.ExitCode)
+		}
+		if crashInfo.ExitType != "crash" {
+			t.Fatalf("expected exit type 'crash' for inspect error, got %q", crashInfo.ExitType)
+		}
+	})
+
+	// Test with logs error
+	t.Run("LogsError", func(t *testing.T) {
+		mockClient := newMockPodmanClient()
+		containerID := "test-container"
+		mockClient.containers[containerID] = &podman.ContainerInfo{
+			ID:       containerID,
+			Name:     "test-container",
+			State:    "exited",
+			ExitCode: 1,
+		}
+		mockClient.logsErr = io.EOF // Simulate logs error
+
+		mgr := &manager{
+			config:       DefaultManagerConfig(),
+			podmanClient: mockClient,
+		}
+
+		ctx := context.Background()
+		crashInfo := mgr.captureCrashDiagnostics(ctx, containerID)
+
+		// Should still return CrashInfo with exit code
+		if crashInfo == nil {
+			t.Fatal("expected non-nil CrashInfo even with logs error")
+		}
+		if crashInfo.ExitCode != 1 {
+			t.Fatalf("expected exit code 1, got %d", crashInfo.ExitCode)
+		}
+		// LastOutput should contain error message
+		if !strings.Contains(crashInfo.LastOutput, "failed to capture logs") {
+			t.Fatalf("expected LastOutput to contain error message, got %q", crashInfo.LastOutput)
+		}
+	})
+}
+
+
+// **Feature: deployment-crash-diagnostics, Property 3: Crash info persisted in deployment state**
+// *For any* container crash, the DeploymentState.CrashInfo field should be populated
+// and SaveDeployment should be called with the updated state.
+// **Validates: Requirements 2.1, 2.3**
+func TestCrashInfoPersistedInDeploymentState(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		// Generate random exit code (0-255)
+		exitCode := rapid.IntRange(0, 255).Draw(t, "exitCode")
+
+		// Generate random log output (0-100 lines)
+		numLines := rapid.IntRange(0, 100).Draw(t, "numLines")
+		var logLines []string
+		for i := 0; i < numLines; i++ {
+			line := rapid.StringMatching(`[a-zA-Z0-9 ]{0,80}`).Draw(t, "logLine")
+			logLines = append(logLines, line)
+		}
+		logOutput := strings.Join(logLines, "\n")
+
+		// Create mock components
+		mockClient := newMockPodmanClient()
+		mockStore := newMockStateStore()
+		mockHealthChecker := newMockHealthChecker()
+		mockLogStreamer := newMockLogStreamer()
+
+		// Create deployment ID and container ID
+		deploymentID := rapid.StringMatching(`[a-z0-9-]{8,36}`).Draw(t, "deploymentID")
+		containerID := "container-" + deploymentID
+
+		// Set up container with exit code and logs
+		mockClient.containers[containerID] = &podman.ContainerInfo{
+			ID:       containerID,
+			Name:     "narvana-" + deploymentID,
+			State:    "exited",
+			ExitCode: exitCode,
+		}
+		mockClient.logs[containerID] = logOutput
+
+		// Create manager
+		config := DefaultManagerConfig()
+		config.MaxRestarts = 0 // Force failure after first exit to test persistence
+		mgr := &manager{
+			config:         config,
+			podmanClient:   mockClient,
+			stateStore:     mockStore,
+			healthChecker:  mockHealthChecker,
+			logStreamer:    mockLogStreamer,
+			statusReporter: &NoOpStatusReporter{},
+			deployments:    make(map[string]*deploymentContext),
+			shutdownCh:     make(chan struct{}),
+		}
+
+		// Create initial deployment state
+		now := time.Now()
+		deployState := &models.DeploymentState{
+			DeploymentID: deploymentID,
+			ContainerID:  containerID,
+			Artifact:     "test-artifact",
+			BuildType:    models.BuildTypeOCI,
+			Config:       models.RuntimeConfig{ResourceTier: models.TierSmall},
+			Status:       models.StatusRunning,
+			RestartCount: 0,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}
+
+		// Create deployment context
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		dc := &deploymentContext{
+			state:      deployState,
+			cancelFunc: cancel,
+		}
+
+		// Register deployment
+		mgr.deployments[deploymentID] = dc
+
+		// Save initial state
+		mockStore.SaveDeployment(deployState)
+
+		// Simulate container exit handling
+		mgr.handleContainerExit(ctx, dc)
+
+		// Load the persisted state
+		persistedState, err := mockStore.LoadDeployment(deploymentID)
+		if err != nil {
+			t.Fatalf("failed to load persisted deployment: %v", err)
+		}
+
+		// Verify CrashInfo is persisted
+		if persistedState.CrashInfo == nil {
+			t.Fatal("expected CrashInfo to be persisted, got nil")
+		}
+
+		// Verify exit code is persisted correctly
+		if persistedState.CrashInfo.ExitCode != exitCode {
+			t.Fatalf("persisted exit code mismatch: expected %d, got %d",
+				exitCode, persistedState.CrashInfo.ExitCode)
+		}
+
+		// Verify exit type is persisted correctly
+		expectedExitType, expectedSignal := classifyExitCode(exitCode)
+		if persistedState.CrashInfo.ExitType != expectedExitType {
+			t.Fatalf("persisted exit type mismatch: expected %q, got %q",
+				expectedExitType, persistedState.CrashInfo.ExitType)
+		}
+		if persistedState.CrashInfo.Signal != expectedSignal {
+			t.Fatalf("persisted signal mismatch: expected %q, got %q",
+				expectedSignal, persistedState.CrashInfo.Signal)
+		}
+
+		// Verify LastOutput is persisted (truncated to 100 lines)
+		expectedOutput := truncateOutput(logOutput, 100)
+		if persistedState.CrashInfo.LastOutput != expectedOutput {
+			t.Fatalf("persisted LastOutput mismatch")
+		}
+
+		// Verify CapturedAt is set
+		if persistedState.CrashInfo.CapturedAt.IsZero() {
+			t.Fatal("expected non-zero CapturedAt in persisted state")
+		}
+
+		// Verify deployment status is failed (since MaxRestarts=0)
+		if persistedState.Status != models.StatusFailed {
+			t.Fatalf("expected status %q, got %q", models.StatusFailed, persistedState.Status)
+		}
+	})
+}
+
+// TestFailDeploymentIncludesCrashDiagnostics tests that failDeployment includes crash diagnostics in error message.
+// **Feature: deployment-crash-diagnostics, Property 4: Failure message includes diagnostics**
+// **Validates: Requirements 1.4, 2.2**
+func TestFailDeploymentIncludesCrashDiagnostics(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		// Generate random crash info
+		exitCode := rapid.IntRange(1, 128).Draw(t, "exitCode")
+		numLines := rapid.IntRange(1, 50).Draw(t, "numLines")
+		var logLines []string
+		for i := 0; i < numLines; i++ {
+			line := rapid.StringMatching(`[a-zA-Z0-9 ]{10,80}`).Draw(t, "logLine")
+			logLines = append(logLines, line)
+		}
+		lastOutput := strings.Join(logLines, "\n")
+
+		// Create mock components
+		mockStore := newMockStateStore()
+
+		// Create deployment ID
+		deploymentID := rapid.StringMatching(`[a-z0-9-]{8,36}`).Draw(t, "deploymentID")
+
+		// Create manager
+		mgr := &manager{
+			config:         DefaultManagerConfig(),
+			stateStore:     mockStore,
+			statusReporter: &NoOpStatusReporter{},
+			deployments:    make(map[string]*deploymentContext),
+			shutdownCh:     make(chan struct{}),
+		}
+
+		// Create deployment state with crash info
+		now := time.Now()
+		crashInfo := &models.CrashInfo{
+			ExitCode:   exitCode,
+			ExitType:   "crash",
+			LastOutput: lastOutput,
+			CapturedAt: now,
+		}
+
+		deployState := &models.DeploymentState{
+			DeploymentID: deploymentID,
+			ContainerID:  "container-123",
+			Artifact:     "test-artifact",
+			BuildType:    models.BuildTypeOCI,
+			Config:       models.RuntimeConfig{ResourceTier: models.TierSmall},
+			Status:       models.StatusRunning,
+			CrashInfo:    crashInfo,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}
+
+		// Create deployment context
+		dc := &deploymentContext{
+			state: deployState,
+		}
+
+		// Register deployment
+		mgr.deployments[deploymentID] = dc
+
+		// Call failDeployment
+		failureMessage := "exceeded maximum restart attempts (3)"
+		mgr.failDeployment(dc, failureMessage)
+
+		// Load the persisted state
+		persistedState, err := mockStore.LoadDeployment(deploymentID)
+		if err != nil {
+			t.Fatalf("failed to load persisted deployment: %v", err)
+		}
+
+		// Verify error message includes the original failure message
+		if !strings.Contains(persistedState.ErrorMessage, failureMessage) {
+			t.Fatalf("error message should contain original failure message %q, got %q",
+				failureMessage, persistedState.ErrorMessage)
+		}
+
+		// Verify error message includes container output
+		if !strings.Contains(persistedState.ErrorMessage, "Last container output") {
+			t.Fatalf("error message should contain 'Last container output', got %q",
+				persistedState.ErrorMessage)
+		}
+
+		// Verify some of the last output is included (at least part of it)
+		// The output may be truncated to 500 chars, so check for partial match
+		outputIncluded := false
+		for _, line := range logLines {
+			if strings.Contains(persistedState.ErrorMessage, line) {
+				outputIncluded = true
+				break
+			}
+		}
+		if !outputIncluded && len(lastOutput) > 0 {
+			t.Fatalf("error message should include some of the last output")
+		}
+
+		// Verify status is failed
+		if persistedState.Status != models.StatusFailed {
+			t.Fatalf("expected status %q, got %q", models.StatusFailed, persistedState.Status)
+		}
+
+		// Verify CrashInfo is still present
+		if persistedState.CrashInfo == nil {
+			t.Fatal("CrashInfo should be preserved in persisted state")
+		}
+	})
+}
+
+
+// **Feature: deployment-crash-diagnostics, Property 2: Exit code included in crash diagnostics**
+// *For any* container exit, the captured CrashInfo should contain the actual exit code from the container inspection.
+// **Validates: Requirements 1.2, 2.1**
+func TestExitCodeIncludedInCrashDiagnostics(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		// Generate random exit code in the valid range 0-255
+		exitCode := rapid.IntRange(0, 255).Draw(t, "exitCode")
+
+		// Generate random container ID
+		containerID := rapid.StringMatching(`[a-z0-9-]{8,36}`).Draw(t, "containerID")
+
+		// Create mock podman client with container having the specific exit code
+		mockClient := newMockPodmanClient()
+		mockClient.containers[containerID] = &podman.ContainerInfo{
+			ID:       containerID,
+			Name:     "test-container-" + containerID,
+			State:    "exited",
+			ExitCode: exitCode,
+		}
+		// Set empty logs to avoid nil issues
+		mockClient.logs[containerID] = ""
+
+		// Create manager with mock client
+		mgr := &manager{
+			config:       DefaultManagerConfig(),
+			podmanClient: mockClient,
+		}
+
+		// Capture crash diagnostics
+		ctx := context.Background()
+		crashInfo := mgr.captureCrashDiagnostics(ctx, containerID)
+
+		// Property: CrashInfo should not be nil
+		if crashInfo == nil {
+			t.Fatal("expected non-nil CrashInfo")
+		}
+
+		// Property: CrashInfo.ExitCode should match the actual exit code from container inspection
+		if crashInfo.ExitCode != exitCode {
+			t.Fatalf("CrashInfo.ExitCode mismatch: expected %d (from container inspection), got %d",
+				exitCode, crashInfo.ExitCode)
+		}
+
+		// Verify the exit code came from the container inspection by checking the mock
+		inspectedContainer, err := mockClient.InspectContainer(ctx, containerID)
+		if err != nil {
+			t.Fatalf("failed to inspect container: %v", err)
+		}
+		if crashInfo.ExitCode != inspectedContainer.ExitCode {
+			t.Fatalf("CrashInfo.ExitCode (%d) does not match InspectContainer.ExitCode (%d)",
+				crashInfo.ExitCode, inspectedContainer.ExitCode)
+		}
+	})
+}

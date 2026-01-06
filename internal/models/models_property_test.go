@@ -119,7 +119,121 @@ func TestDeploymentStateJSONRoundTrip(t *testing.T) {
 		if state.UpdatedAt.Unix() != restored.UpdatedAt.Unix() {
 			t.Fatalf("UpdatedAt mismatch: %v != %v", state.UpdatedAt, restored.UpdatedAt)
 		}
+		// Verify CrashInfo is preserved
+		if (state.CrashInfo == nil) != (restored.CrashInfo == nil) {
+			t.Fatalf("CrashInfo nil mismatch: original=%v, restored=%v", state.CrashInfo == nil, restored.CrashInfo == nil)
+		}
+		if state.CrashInfo != nil {
+			if state.CrashInfo.ExitCode != restored.CrashInfo.ExitCode {
+				t.Fatalf("CrashInfo.ExitCode mismatch: %d != %d", state.CrashInfo.ExitCode, restored.CrashInfo.ExitCode)
+			}
+			if state.CrashInfo.Signal != restored.CrashInfo.Signal {
+				t.Fatalf("CrashInfo.Signal mismatch: %q != %q", state.CrashInfo.Signal, restored.CrashInfo.Signal)
+			}
+			if state.CrashInfo.ExitType != restored.CrashInfo.ExitType {
+				t.Fatalf("CrashInfo.ExitType mismatch: %q != %q", state.CrashInfo.ExitType, restored.CrashInfo.ExitType)
+			}
+			if state.CrashInfo.LastOutput != restored.CrashInfo.LastOutput {
+				t.Fatalf("CrashInfo.LastOutput mismatch")
+			}
+			if state.CrashInfo.CapturedAt.Unix() != restored.CrashInfo.CapturedAt.Unix() {
+				t.Fatalf("CrashInfo.CapturedAt mismatch: %v != %v", state.CrashInfo.CapturedAt, restored.CrashInfo.CapturedAt)
+			}
+		}
 	})
+}
+
+// **Feature: deployment-crash-diagnostics, Property: CrashInfo round-trip**
+// For any valid CrashInfo, serializing to JSON and deserializing should produce
+// an equivalent CrashInfo.
+// **Validates: Requirements 2.3**
+func TestCrashInfoJSONRoundTrip(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		// Generate a random CrashInfo
+		crashInfo := generateCrashInfo(t)
+
+		// Serialize to JSON
+		data, err := json.Marshal(crashInfo)
+		if err != nil {
+			t.Fatalf("failed to marshal CrashInfo: %v", err)
+		}
+
+		// Deserialize back
+		var restored CrashInfo
+		err = json.Unmarshal(data, &restored)
+		if err != nil {
+			t.Fatalf("failed to unmarshal CrashInfo: %v", err)
+		}
+
+		// Verify all fields are preserved
+		if crashInfo.ExitCode != restored.ExitCode {
+			t.Fatalf("ExitCode mismatch: %d != %d", crashInfo.ExitCode, restored.ExitCode)
+		}
+		if crashInfo.Signal != restored.Signal {
+			t.Fatalf("Signal mismatch: %q != %q", crashInfo.Signal, restored.Signal)
+		}
+		if crashInfo.ExitType != restored.ExitType {
+			t.Fatalf("ExitType mismatch: %q != %q", crashInfo.ExitType, restored.ExitType)
+		}
+		if crashInfo.LastOutput != restored.LastOutput {
+			t.Fatalf("LastOutput mismatch: %q != %q", crashInfo.LastOutput, restored.LastOutput)
+		}
+		// Compare timestamps (JSON loses nanosecond precision, so compare Unix seconds)
+		if crashInfo.CapturedAt.Unix() != restored.CapturedAt.Unix() {
+			t.Fatalf("CapturedAt mismatch: %v != %v", crashInfo.CapturedAt, restored.CapturedAt)
+		}
+	})
+}
+
+// generateCrashInfo creates a random CrashInfo for testing.
+func generateCrashInfo(t *rapid.T) CrashInfo {
+	exitTypes := []string{"crash", "clean_exit", "signal"}
+	exitTypeIdx := rapid.IntRange(0, len(exitTypes)-1).Draw(t, "exitTypeIndex")
+	exitType := exitTypes[exitTypeIdx]
+
+	// Generate exit code based on exit type
+	var exitCode int
+	var signal string
+	switch exitType {
+	case "clean_exit":
+		exitCode = 0
+	case "crash":
+		exitCode = rapid.IntRange(1, 128).Draw(t, "exitCode")
+	case "signal":
+		// Signal exit codes are 128 + signal number
+		signals := []struct {
+			code int
+			name string
+		}{
+			{137, "SIGKILL"},
+			{143, "SIGTERM"},
+			{139, "SIGSEGV"},
+			{134, "SIGABRT"},
+			{136, "SIGFPE"},
+		}
+		sigIdx := rapid.IntRange(0, len(signals)-1).Draw(t, "signalIndex")
+		exitCode = signals[sigIdx].code
+		signal = signals[sigIdx].name
+	}
+
+	// Generate last output (0-100 lines of random text)
+	numLines := rapid.IntRange(0, 100).Draw(t, "numOutputLines")
+	var lastOutput string
+	for i := 0; i < numLines; i++ {
+		line := rapid.StringMatching(`[a-zA-Z0-9 ]{0,80}`).Draw(t, "outputLine")
+		if i > 0 {
+			lastOutput += "\n"
+		}
+		lastOutput += line
+	}
+
+	return CrashInfo{
+		ExitCode:   exitCode,
+		Signal:     signal,
+		ExitType:   exitType,
+		LastOutput: lastOutput,
+		CapturedAt: time.Unix(rapid.Int64Range(0, 2000000000).Draw(t, "capturedAt"), 0),
+	}
 }
 
 // generateDeploymentState creates a random DeploymentState for testing.
@@ -179,5 +293,15 @@ func generateDeploymentState(t *rapid.T) DeploymentState {
 		RestartCount: rapid.IntRange(0, 10).Draw(t, "restartCount"),
 		CreatedAt:    time.Unix(rapid.Int64Range(0, 2000000000).Draw(t, "createdAt"), 0),
 		UpdatedAt:    time.Unix(rapid.Int64Range(0, 2000000000).Draw(t, "updatedAt"), 0),
+		CrashInfo:    generateOptionalCrashInfo(t),
 	}
+}
+
+// generateOptionalCrashInfo creates an optional CrashInfo for testing.
+func generateOptionalCrashInfo(t *rapid.T) *CrashInfo {
+	if !rapid.Bool().Draw(t, "hasCrashInfo") {
+		return nil
+	}
+	crashInfo := generateCrashInfo(t)
+	return &crashInfo
 }
