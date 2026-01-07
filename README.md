@@ -4,7 +4,7 @@
 [![gRPC](https://img.shields.io/badge/gRPC-Protocol-244c5a?style=flat&logo=grpc)](https://grpc.io/)
 [![Podman](https://img.shields.io/badge/Podman-Container_Runtime-892CA0?style=flat&logo=podman)](https://podman.io/)
 [![Nix](https://img.shields.io/badge/Nix-Flakes-5277C3?style=flat&logo=nixos)](https://nixos.org/)
-[![License](https://img.shields.io/badge/License-MIT-green?style=flat)](LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue?style=flat)](LICENSE)
 
 A lightweight, high-performance node agent for managing containerized deployments on bare-metal and VM infrastructure. The agent runs on each deployment node, orchestrating containers via Podman and maintaining bidirectional communication with the Narvana control plane.
 
@@ -331,4 +331,4 @@ go test -v ./...    # Verbose output
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) for details.
+Apache License 2.0 - see [LICENSE](LICENSE) for details.
